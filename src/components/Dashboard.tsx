@@ -31,7 +31,8 @@ export function Dashboard({ client, workspace, user, connection, onSignOut }: {
   const owner = workspace.owner_id === userId
   const { data: role } = useAnalytics<WorkspaceRole>(client, 'crm_my_workspace_role', { p_workspace_id: workspace.id }, revision)
   const admin = role === null ? owner : role === 'admin'
-  const section = selectedSection === 'members' && !admin ? 'leads' : selectedSection
+  const requiresAdmin = selectedSection === 'parser' || selectedSection === 'members'
+  const section = !admin && requiresAdmin ? 'leads' : selectedSection
   const choose = (next: Section) => { setSection(next); setMobileNav(false) }
 
   return <div className="app-shell">
@@ -42,9 +43,9 @@ export function Dashboard({ client, workspace, user, connection, onSignOut }: {
       <nav>
         <button className={section === 'overview' ? 'active' : ''} onClick={() => choose('overview')}><CircleGauge /> <span>Обзор</span></button>
         <button className={section === 'leads' ? 'active' : ''} onClick={() => choose('leads')}><Building2 /> <span>Лиды</span></button>
-        <button className={section === 'parser' ? 'active' : ''} onClick={() => choose('parser')}>
+        {admin && <button className={section === 'parser' ? 'active' : ''} onClick={() => choose('parser')}>
           <Map /> <span>Парсер</span>
-        </button>
+        </button>}
         <button className={section === 'statistics' ? 'active' : ''} onClick={() => choose('statistics')}><BarChart3 /> <span>Статистика</span></button>
         <button className={section === 'archive' ? 'active' : ''} onClick={() => choose('archive')}><Archive /> <span>Архив</span></button>
         <button className={section === 'employee' ? 'active' : ''} onClick={() => choose('employee')}><UserRound /> <span>Личный кабинет</span></button>
@@ -60,7 +61,7 @@ export function Dashboard({ client, workspace, user, connection, onSignOut }: {
         <strong className="team-title">{workspace.name}</strong>
         <div className="top-actions">
           <button className="icon-button" title="Команда и код приглашения" onClick={() => setTeamOpen(true)}><UsersRound /></button>
-          {owner && <button className="icon-button" title="Подключение к Supabase" onClick={() => setConnectionOpen(true)}><Database /></button>}
+          {admin && <button className="icon-button" title="Подключение к Supabase" onClick={() => setConnectionOpen(true)}><Database /></button>}
           <button className="icon-button" title="Выйти" onClick={onSignOut}><LogOut /></button>
           <AccountMenu login={login} metadata={user.user_metadata} onOpenProfile={() => choose('employee')} onSignOut={onSignOut} />
         </div>
@@ -80,7 +81,7 @@ export function Dashboard({ client, workspace, user, connection, onSignOut }: {
       </main>
     </div>
     {teamOpen && <TeamDialog workspace={workspace} email={login} onClose={() => setTeamOpen(false)} />}
-    {owner && connectionOpen && <ConnectionDialog details={connection} onClose={() => setConnectionOpen(false)} />}
+    {admin && connectionOpen && <ConnectionDialog details={connection} onClose={() => setConnectionOpen(false)} />}
   </div>
 }
 
