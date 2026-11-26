@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { randomUUID, randomBytes } from 'node:crypto'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
 import { mkdtemp, rm, readFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -9,6 +11,76 @@ import test from 'node:test'
 import { SqliteImportStore } from '../local-parser/.test-output/local-parser/src/sqliteStore.js'
 import { normalizeSourceCompanyCard } from '../local-parser/.test-output/src/imports/normalize.js'
 import { classifyCompanies } from '../local-parser/.test-output/src/imports/classify.js'
+
+test('browser pairing exchanges a one-time grant for an origin- and workspace-scoped token', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'pahota-parser-browser-pair-'))
+  const workspaceId = randomUUID()
+  const userId = randomUUID()
+  const origin = 'https://crm.example.test'
+  const otherOrigin = 'https://other.example.test'
+  const code = randomBytes(32).toString('hex')
+  const publishableKey = 'sb_publishable_parser_fixture_only'
+  const disabledManualToken = randomBytes(32).toString('base64url')
+  const exchanges = []
+  const verifier = createServer(async (request, response) => {
+    let body = ''
+    for await (const chunk of request) body += chunk
+    const credentials = JSON.parse(body)
+    exchanges.push({ path: request.url, headers: request.headers, credentials })
+    response.writeHead(200, { 'Content-Type': 'application/json' })
+    response.end(JSON.stringify(exchanges.length === 1 && credentials.p_code === code && credentials.p_origin === origin
+      ? { workspace_id: workspaceId, user_id: userId } : null))
+  })
+  await new Promise((resolve) => verifier.listen(0, '127.0.0.1', resolve))
+  let child
+  try {
+    child = spawn(process.execPath, ['local-parser/.test-output/local-parser/src/server.js'], {
+      cwd: new URL('..', import.meta.url), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, LOCALAPPDATA: folder, PARSER_PORT: '0', PARSER_PAIRING_TOKEN: disabledManualToken,
+        PARSER_ALLOWED_ORIGINS: `${origin},${otherOrigin}`, PARSER_REQUIRE_BROWSER_PAIRING: 'true',
+        PARSER_SUPABASE_URL: `http://127.0.0.1:${verifier.address().port}`, PARSER_SUPABASE_PUBLISHABLE_KEY: publishableKey },
+    })
+    const base = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Local API startup timeout')), 15_000)
+      child.once('error', (error) => { clearTimeout(timer); reject(error) })
+      child.once('exit', (status) => { clearTimeout(timer); reject(new Error(`Local API exited: ${status}`)) })
+      child.stdout.on('data', (data) => {
+        const url = data.toString().match(/http:\/\/127\.0\.0\.1:\d+/)?.[0]
+        if (url) { clearTimeout(timer); resolve(url) }
+      })
+    })
+    const request = (path, { body, token, site = origin } = {}) => fetch(base + path, {
+      method: body ? 'POST' : 'GET',
+      headers: { Origin: site, ...(token ? { Authorization: `Bearer ${token}` } : {}), 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(10_000),
+    })
+    const pair = () => request('/v1/pair', { body: { code } })
+    const runs = (team) => `/v1/runs?workspaceId=${team}`
+    assert.deepEqual(await (await request('/v1/bootstrap')).json(), { protocolVersion: 5, browserPairing: true })
+    assert.equal((await request('/v1/bootstrap', { site: 'https://untrusted.example.test' })).status, 403)
+    assert.equal((await request(runs(workspaceId), { token: disabledManualToken })).status, 401)
+    const { token } = await (await pair()).json()
+    assert.match(token, /^[A-Za-z0-9_-]{43}$/)
+    assert.equal(exchanges[0].path, '/rest/v1/rpc/crm_consume_parser_pairing')
+    assert.equal(exchanges[0].headers.apikey, publishableKey)
+    assert.equal(exchanges[0].headers.authorization, undefined)
+    assert.deepEqual(exchanges[0].credentials, { p_code: code, p_origin: origin })
+    assert.equal((await pair()).status, 401)
+    assert.equal((await request(runs(workspaceId), { token, site: otherOrigin })).status, 401)
+    assert.equal((await request(runs(randomUUID()), { token })).status, 403)
+    assert.equal((await request('/v1/runs', { token, body: { workspaceId, createdBy: randomUUID() } })).status, 403)
+    assert.deepEqual(await (await request(runs(workspaceId), { token })).json(), { runs: [] })
+  } finally {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const stopped = once(child, 'close')
+      child.kill()
+      await stopped
+    }
+    await new Promise((resolve) => verifier.close(resolve))
+    await rm(folder, { recursive: true, force: true })
+  }
+})
 
 test('HTTP API includes stopped draft cards, prepares publication and returns its updated run', async () => {
   const folder = await mkdtemp(join(tmpdir(), 'pahota-parser-api-'))

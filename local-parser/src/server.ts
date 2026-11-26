@@ -6,47 +6,74 @@ import { localParserProtocolVersion } from '../../src/imports/protocol.ts'
 import { LocalImportService } from './importService.ts'
 import { defaultDatabasePath } from './sqliteStore.ts'
 import { isAllowedOrigin, parseAllowedOrigins, tokenMatches } from './security.ts'
+import { BrowserPairing, pairingCodePattern, supabasePairingVerifier, uuidPattern, type ParserScope } from './browserPairing.ts'
 
 const host = '127.0.0.1'
 const port = Number(process.env.PARSER_PORT ?? 43127)
 if (!Number.isSafeInteger(port) || port < 0 || port > 65535) throw new Error('PARSER_PORT должен быть целым числом от 0 до 65535.')
 const allowedOrigins = parseAllowedOrigins(process.env.PARSER_ALLOWED_ORIGINS)
-const pairingToken = process.env.PARSER_PAIRING_TOKEN ?? randomBytes(32).toString('base64url')
-if (pairingToken.length < 32) throw new Error('PARSER_PAIRING_TOKEN должен содержать не менее 32 символов.')
+const browserPairing = new BrowserPairing(supabasePairingVerifier(
+  process.env.PARSER_SUPABASE_URL, process.env.PARSER_SUPABASE_PUBLISHABLE_KEY,
+))
+const browserOnly = process.env.PARSER_REQUIRE_BROWSER_PAIRING === 'true'
+const manualToken = browserOnly ? null : (process.env.PARSER_PAIRING_TOKEN ?? randomBytes(32).toString('base64url'))
+if (browserOnly && !browserPairing.enabled) throw new Error('Запуск из браузера требует настройки Supabase.')
+if (manualToken !== null && manualToken.length < 32) throw new Error('PARSER_PAIRING_TOKEN должен содержать не менее 32 символов.')
 
 let activeService: LocalImportService | null = null
 let shuttingDown = false
 const recentRequests = new Map<string, number[]>()
-const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+class ParserScopeError extends Error {}
 
 const server = createServer(async (request, response) => {
+  const address = server.address()
+  if (!address || typeof address === 'string' || request.headers.host !== `${host}:${address.port}`) {
+    return sendJson(response, 403, { error: 'Запрос должен быть адресован локальному парсеру.' })
+  }
   const origin = request.headers.origin
   if (!isAllowedOrigin(origin, allowedOrigins)) return sendJson(response, 403, { error: 'Origin не разрешён локальному парсеру.' })
   applyCors(response, origin)
   if (request.method === 'OPTIONS') { response.writeHead(204); response.end(); return }
-  if (!tokenMatches(readBearer(request), pairingToken)) return sendJson(response, 401, { error: 'Неверный локальный токен. Сверьте его с токеном в терминале парсера.' })
-  if (!rateAllowed(request, origin)) {
-    response.setHeader('Retry-After', '10')
-    return sendJson(response, 429, { error: 'Слишком много запросов к локальному парсеру.' })
-  }
-  const service = activeService
-  if (!service) return sendJson(response, 503, { error: 'Локальный парсер запускается. Повторите подключение через несколько секунд.' })
-
-  const url = new URL(request.url ?? '/', `http://${host}:${port}`)
-  const path = url.pathname
   try {
+    const url = new URL(request.url ?? '/', `http://${host}:${address.port}`)
+    const path = url.pathname
+    const bootstrap = request.method === 'GET' && path === '/v1/bootstrap'
+    const pair = request.method === 'POST' && path === '/v1/pair'
+    const bearer = readBearer(request)
+    const scope = browserPairing.authorize(bearer, origin)
+    if (!bootstrap && !pair && !scope && !(manualToken && tokenMatches(bearer, manualToken))) {
+      return sendJson(response, 401, { error: 'Локальное подключение истекло. Подключитесь заново.' })
+    }
+    if (!rateAllowed(request, origin, pair)) {
+      response.setHeader('Retry-After', '10')
+      return sendJson(response, 429, { error: 'Слишком много запросов к локальному парсеру.' })
+    }
+    const service = activeService
+    if (!service) return sendJson(response, 503, { error: 'Локальный парсер запускается. Повторите подключение через несколько секунд.' })
+    if (bootstrap) {
+      return sendJson(response, 200, { protocolVersion: localParserProtocolVersion, browserPairing: browserPairing.enabled })
+    }
+    if (pair) {
+      if (!browserPairing.enabled) return sendJson(response, 409, { error: 'Этот процесс запущен без подключения к Supabase.' })
+      const body = await readJson(request)
+      if (!isRecord(body) || typeof body.code !== 'string' || !pairingCodePattern.test(body.code)) {
+        return sendJson(response, 400, { error: 'Некорректный код подключения.' })
+      }
+      const result = await browserPairing.exchange(body.code, origin)
+      return result ? sendJson(response, 200, result) : sendJson(response, 401, { error: 'Код подключения недействителен или уже использован.' })
+    }
     if (request.method === 'GET' && path === '/v1/health') {
       return sendJson(response, 200, { ok: true, storage: 'sqlite', browser: 'local-chromium', protocolVersion: localParserProtocolVersion })
     }
     if (path === '/v1/runs' && request.method === 'GET') {
-      const workspaceId = requireUuid(url.searchParams.get('workspaceId'), 'workspaceId')
+      const workspaceId = requireScopedUuid(url.searchParams.get('workspaceId'), 'workspaceId', scope)
       return sendJson(response, 200, { runs: await service.listRuns(workspaceId, integer(url.searchParams.get('limit'), 25, 1, 100)) })
     }
     if (path === '/v1/runs' && request.method === 'POST') {
       const body = await readJson(request)
       if (!isRecord(body)) return sendJson(response, 400, { error: 'Тело запроса должно быть JSON-объектом.' })
-      const workspaceId = requireUuid(body.workspaceId, 'workspaceId')
-      const createdBy = requireUuid(body.createdBy, 'createdBy')
+      const workspaceId = requireScopedUuid(body.workspaceId, 'workspaceId', scope)
+      const createdBy = requireScopedUuid(body.createdBy, 'createdBy', scope)
       const source = body.source
       const city = boundedText(body.city, 'Город', 200)
       const niche = boundedText(body.niche, 'Ниша', 200)
@@ -65,12 +92,12 @@ const server = createServer(async (request, response) => {
     if (!match || !uuidPattern.test(match[1]) || (match[3] && !uuidPattern.test(match[3]))) return sendJson(response, 404, { error: 'Маршрут локального парсера не найден.' })
     const [, runId, action, candidateId] = match
     if (request.method === 'GET' && !action) {
-      const workspaceId = requireUuid(url.searchParams.get('workspaceId'), 'workspaceId')
+      const workspaceId = requireScopedUuid(url.searchParams.get('workspaceId'), 'workspaceId', scope)
       const run = await service.getRun(workspaceId, runId)
       return run ? sendJson(response, 200, { run }) : sendJson(response, 404, { error: 'Локальный пакет не найден.' })
     }
     if (request.method === 'GET' && action === 'candidates') {
-      const workspaceId = requireUuid(url.searchParams.get('workspaceId'), 'workspaceId')
+      const workspaceId = requireScopedUuid(url.searchParams.get('workspaceId'), 'workspaceId', scope)
       const page = integer(url.searchParams.get('page'), 0, 0, 100_000)
       const pageSize = integer(url.searchParams.get('pageSize'), 50, 1, 100)
       const search = url.searchParams.get('search') ?? ''
@@ -78,7 +105,7 @@ const server = createServer(async (request, response) => {
       return sendJson(response, 200, result)
     }
     if (request.method === 'DELETE' && !action) {
-      const workspaceId = requireUuid(url.searchParams.get('workspaceId'), 'workspaceId')
+      const workspaceId = requireScopedUuid(url.searchParams.get('workspaceId'), 'workspaceId', scope)
       await service.deleteRun(workspaceId, runId)
       return sendJson(response, 200, { ok: true })
     }
@@ -86,7 +113,7 @@ const server = createServer(async (request, response) => {
 
     const body = await readJson(request)
     if (!isRecord(body)) return sendJson(response, 400, { error: 'Тело запроса должно быть JSON-объектом.' })
-    const workspaceId = requireUuid(body.workspaceId, 'workspaceId')
+    const workspaceId = requireScopedUuid(body.workspaceId, 'workspaceId', scope)
     if (action === 'candidates') {
       const candidate = await service.addCandidate(workspaceId, runId, validateCandidateFields(body.fields))
       return sendJson(response, 201, { candidate })
@@ -123,7 +150,7 @@ const server = createServer(async (request, response) => {
     return sendJson(response, 404, { error: 'Маршрут локального парсера не найден.' })
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Локальный парсер завершил действие с ошибкой.'
-    const status = message.includes('не найден') ? 404 : 400
+    const status = error instanceof ParserScopeError ? 403 : message.includes('не найден') ? 404 : 400
     return sendJson(response, status, { error: message })
   }
 })
@@ -160,9 +187,11 @@ async function initializeService(): Promise<void> {
   console.log(`Локальный парсер слушает http://${host}:${typeof address === 'object' && address ? address.port : port}`)
   console.log(`Разрешённые CRM origin: ${[...allowedOrigins].join(', ')}`)
   console.log(`SQLite-файл: ${defaultDatabasePath()}`)
-  console.log('Одноразовый токен подключения CRM (сохраните локально, не публикуйте):')
-  if (process.env.PARSER_PRINT_PAIRING_TOKEN !== 'false') console.log(pairingToken)
-  else console.log('Парсер автоматически подключён к локальному dev-интерфейсу.')
+  if (browserPairing.enabled) console.log('Подключение из браузера доступно для Admin.')
+  if (manualToken && process.env.PARSER_PRINT_PAIRING_TOKEN !== 'false') {
+    console.log('Резервный токен подключения CRM (не передавайте его):')
+    console.log(manualToken)
+  }
   console.log('Оставьте этот процесс запущенным только на время работы с разделом «Парсер». Ctrl+C завершит его.')
 }
 
@@ -183,11 +212,11 @@ function readBearer(request: IncomingMessage): string | undefined {
   const header = request.headers.authorization
   return header?.startsWith('Bearer ') ? header.slice('Bearer '.length) : undefined
 }
-function rateAllowed(request: IncomingMessage, origin: string): boolean {
-  const key = `${request.socket.remoteAddress ?? 'unknown'}|${origin}`
+function rateAllowed(request: IncomingMessage, origin: string, pair: boolean): boolean {
+  const key = `${request.socket.remoteAddress ?? 'unknown'}|${origin}|${pair ? 'pair' : 'api'}`
   const now = Date.now()
   const recent = (recentRequests.get(key) ?? []).filter((timestamp) => now - timestamp < 10_000)
-  if (recent.length >= 60) return false
+  if (recent.length >= (pair ? 5 : 60)) return false
   recent.push(now)
   recentRequests.set(key, recent)
   return true
@@ -207,8 +236,11 @@ function sendJson(response: ServerResponse, status: number, payload: unknown): v
   response.end(JSON.stringify(payload))
 }
 function isRecord(value: unknown): value is Record<string, unknown> { return Boolean(value && typeof value === 'object' && !Array.isArray(value)) }
-function requireUuid(value: unknown, field: string): string {
+function requireScopedUuid(value: unknown, field: 'workspaceId' | 'createdBy', scope: ParserScope | null): string {
   if (typeof value !== 'string' || !uuidPattern.test(value)) throw new Error(`Некорректный ${field}.`)
+  if (scope && value.toLowerCase() !== (field === 'workspaceId' ? scope.workspaceId : scope.userId)) {
+    throw new ParserScopeError('Подключение выдано для другой команды или учётной записи.')
+  }
   return value
 }
 function boundedText(value: unknown, label: string, max: number): string {

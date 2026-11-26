@@ -1,12 +1,7 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
+import publishedSettings from './defaultSupabaseSettings.json'
 
 export interface ConnectionSettings { url: string; key: string; configurationError?: string }
-
-// Public connection settings for the release, also available in its browser bundle.
-const publishedSettings: ConnectionSettings = {
-  url: 'https://lpnpjezjzlmjkehdldtg.supabase.co',
-  key: 'sb_publishable_gxKesbYjrpbYuWs9WKNhAQ_RIZLQz6k',
-}
 
 export function readSettings(): ConnectionSettings {
   const envUrl = import.meta.env.VITE_SUPABASE_URL?.trim()

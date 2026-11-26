@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createServer } from 'vite'
+import { build, preview } from 'vite'
 import react from '@vitejs/plugin-react'
 import { chromium } from '../local-parser/node_modules/playwright/index.mjs'
 import { SqliteImportStore } from '../local-parser/.test-output/local-parser/src/sqliteStore.js'
@@ -13,6 +13,7 @@ import { LocalImportService } from '../local-parser/.test-output/local-parser/sr
 const folder = await mkdtemp(join(tmpdir(), 'pahota-parser-browser-'))
 const workspaceId = randomUUID()
 const userId = randomUUID()
+const pairingCode = 'a'.repeat(64)
 const store = await SqliteImportStore.open(join(folder, 'imports.sqlite'))
 const cards = [
   { sourceCardId: '101', companyName: 'Компания с сайтом', website: 'https://company.example/contacts', websiteCheckStatus: 'present' },
@@ -42,17 +43,25 @@ try {
   const manuallyExcluded = all.items.find((candidate) => candidate.companyName === 'Исключена вручную')
   assert.ok(manuallyExcluded)
   await service.decideCandidates(workspaceId, run.id, [manuallyExcluded.candidateId], 'exclude')
-  const moduleId = 'virtual:parser-regression'
-  vite = await createServer({ configFile: false, envFile: false, cacheDir: join(folder, 'vite-cache'),
-    server: { host: '127.0.0.1', port: 5189 },
-    plugins: [react(), { name: 'parser-regression', resolveId: (id) => id === moduleId ? `\0${id}` : null,
-      load: (id) => id === `\0${moduleId}` ? `
+  const config = { configFile: false, envFile: false, cacheDir: join(folder, 'vite-cache'), logLevel: 'warn',
+    build: { outDir: join(folder, 'dist'), emptyOutDir: false, minify: false } }
+  await build({ ...config,
+    plugins: [react(), { name: 'parser-regression', enforce: 'pre',
+      transform: (_source, id) => id.endsWith('/src/main.tsx') ? `
         import React from 'react';
         import { createRoot } from 'react-dom/client';
-        import { ParserPage } from '/src/components/ParserPage.tsx';
+        import { ParserPage } from './components/ParserPage.tsx';
         const query = { select(){return this}, eq(){return this}, order(){return this}, async limit(){return {data:[],error:null}} };
         window.remotePublicationCalls = 0;
+        window.pairingCalls = 0;
         const client = { from(){return query}, rpc(name, args){
+          if (name === 'crm_issue_parser_pairing') {
+            if (args.p_workspace_id !== ${JSON.stringify(workspaceId)} || args.p_origin !== window.location.origin) {
+              throw new Error('Invalid pairing scope');
+            }
+            window.pairingCalls++;
+            return Promise.resolve({ data:${JSON.stringify(pairingCode)},error:null });
+          }
           if (name === 'preview_local_import_publication') {
             window.lastPublicationPreview = args;
             return Promise.resolve({ data:{
@@ -66,7 +75,7 @@ try {
           client, workspaceId:${JSON.stringify(workspaceId)}, userId:${JSON.stringify(userId)}
         }));
       ` : null }] })
-  await vite.listen()
+  vite = await preview({ ...config, preview: { host: '127.0.0.1', port: 0 } })
   const baseURL = `http://127.0.0.1:${vite.httpServer.address().port}`
   browser = await chromium.launch({ headless: true })
   const context = await browser.newContext()
@@ -76,13 +85,32 @@ try {
   const decisionBatchSizes = []
   let rateLimitedOnce = false
   let legacyCompanion = false
+  let pairingExchanges = 0
+  let bootstrapRequests = 0
+  let currentToken = ''
+  let restarted = false
   page.on('pageerror', (error) => errors.push(error.message))
-  await context.addInitScript(() => sessionStorage.setItem('pahota.local-parser-token.v1', 'parser-browser-regression-token-123456789'))
   await context.route('http://127.0.0.1:43127/**', async (route) => {
     const request = route.request()
     const url = new URL(request.url())
     const headers = { 'Access-Control-Allow-Origin': baseURL, 'Access-Control-Allow-Headers': 'authorization,content-type', 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS', 'Access-Control-Expose-Headers': 'Retry-After' }
     if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers })
+    if (url.pathname === '/v1/bootstrap') {
+      assert.equal(request.headers().authorization, undefined)
+      if (bootstrapRequests++ === 0) return route.fulfill({ status: 503, json: { error: 'Starting' }, headers })
+      return route.fulfill({ json: { protocolVersion: 5, browserPairing: true }, headers })
+    }
+    if (url.pathname === '/v1/pair') {
+      assert.equal(request.headers().authorization, undefined)
+      assert.deepEqual(request.postDataJSON(), { code: pairingCode })
+      currentToken = String(++pairingExchanges).padStart(43, 'X')
+      return route.fulfill({ json: { token: currentToken }, headers })
+    }
+    if (url.pathname === '/v1/runs' && pairingExchanges === 1 && !restarted) {
+      restarted = true
+      return route.fulfill({ status: 401, json: { error: 'Expired' }, headers })
+    }
+    assert.equal(request.headers().authorization, `Bearer ${currentToken}`)
     let result
     const runId = url.pathname.split('/')[3]
     if (url.pathname === '/v1/health') result = { ok: true, storage: 'sqlite', browser: 'local-chromium', ...(legacyCompanion ? {} : { protocolVersion: 5 }) }
@@ -111,10 +139,14 @@ try {
     else throw new Error(`Unexpected parser request: ${url.pathname}`)
     return route.fulfill({ json: result, headers })
   })
-  await page.route(baseURL + '/', async (route) => route.fulfill({ contentType: 'text/html', body:
-    await vite.transformIndexHtml('/', `<html><body><div id="root"></div><script type="module" src="/@id/${moduleId}"></script></body></html>`) }))
   await page.goto(baseURL)
+  const launch = page.getByRole('link', { name: 'Запустить парсер' })
+  assert.equal(await launch.getAttribute('href'), 'pahota-parser://start')
+  await launch.evaluate((link) => link.addEventListener('click', (event) => event.preventDefault(), { once: true }))
+  await launch.click()
   await page.getByRole('button', { name: /Кафе · Казань/ }).click()
+  assert.equal(pairingExchanges, 2)
+  assert.equal(await page.evaluate(() => window.pairingCalls), 2)
   const siteCard = page.locator('.candidate-row').filter({ hasText: 'Компания с сайтом' })
   assert.equal(await siteCard.locator('.candidate-website a').getAttribute('href'), 'https://company.example/contacts')
   assert.equal(await siteCard.locator('.candidate-badge').innerText(), 'Исключена: есть сайт')
@@ -205,10 +237,10 @@ try {
   await page.getByRole('alert').filter({ hasText: 'устаревшая версия локального парсера' }).waitFor()
   assert.equal(await page.getByRole('button', { name: /Кафе · Казань/ }).count(), 0)
   assert.deepEqual(errors, [])
-  console.log('PASS: website filter on/off; website payload; unchecked cards; bulk selection; live refresh; persisted decisions and filter mode')
+  console.log('PASS: automatic parser pairing and renewal, website filters, bulk selection, live refresh and persisted decisions')
 } finally {
   await browser?.close()
-  await vite?.close()
+  if (vite) await new Promise((resolve) => vite.httpServer.close(resolve))
   service.close()
   await rm(folder, { recursive: true, force: true })
 }

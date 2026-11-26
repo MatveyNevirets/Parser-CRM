@@ -165,6 +165,11 @@ test('workspace roles agree across directory, profile and administrative access'
     assert.equal((await db.query('select role from public.workspace_members')).rows[0].role, 'admin')
 
     const setRole = (id, role) => db.query('select public.crm_set_workspace_member_role($1,$2,$3)', [team, id, role])
+    const origin = 'https://crm.example.test'
+    const issue = async () => (await db.query('select public.crm_issue_parser_pairing($1,$2) code', [team, origin])).rows[0].code
+    const consume = async (code, site = origin) => (await db.query(
+      'select public.crm_consume_parser_pairing($1,$2) scope', [code, site],
+    )).rows[0].scope
     const members = async () => (await db.query('select public.crm_team_members($1) data', [team])).rows[0].data
     const teamActivity = async () => (await db.query('select public.crm_team_activity($1) data', [team])).rows[0].data
     for (const id of [first, second]) {
@@ -174,6 +179,7 @@ test('workspace roles agree across directory, profile and administrative access'
       assert.equal((await profile(id)).role, 'employee')
       await assert.rejects(() => setRole(id, 'admin'), /только владелец/)
       await assert.rejects(() => members(), /администратору/)
+      await assert.rejects(() => issue(), /администратору/)
     }
     await as(owner)
     await assert.rejects(() => setRole(owner, 'employee'), /Роль владельца/)
@@ -182,6 +188,17 @@ test('workspace roles agree across directory, profile and administrative access'
     await setRole(first, 'admin')
     await setRole(second, 'admin')
     assert.equal((await members()).filter(({ role }) => role === 'admin').length, 3)
+    await as(first)
+    const oneUseCode = await issue()
+    const revokedCode = await issue()
+    assert.match(oneUseCode, /^[a-f0-9]{64}$/)
+    await assert.rejects(() => consume(oneUseCode), /permission denied/)
+    await db.exec('set role anon')
+    await assert.rejects(() => issue(), /permission denied/)
+    assert.equal(await consume(oneUseCode, 'https://other.example.test'), null)
+    assert.deepEqual(await consume(oneUseCode), { workspace_id: team, user_id: first })
+    assert.equal(await consume(oneUseCode), null)
+    await db.exec('set role authenticated')
 
     for (const id of [first, second]) {
       await as(id)
@@ -199,6 +216,9 @@ test('workspace roles agree across directory, profile and administrative access'
     }
     await as(owner)
     await setRole(first, 'employee')
+    await db.exec('set role anon')
+    assert.equal(await consume(revokedCode), null)
+    await db.exec('set role authenticated')
     await as(first)
     assert.equal(await ownRole(), 'employee')
     assert.equal((await profile(first)).role, 'employee')

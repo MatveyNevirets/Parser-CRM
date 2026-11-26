@@ -3,7 +3,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { AlertTriangle, Building2, Check, Download, ExternalLink, Info, LoaderCircle, Map as MapIcon, Play, RefreshCw, Search, ShieldCheck, Square, StopCircle, Trash2, X } from 'lucide-react'
 import { getErrorMessage } from '../lib/errors'
 import { getExistingNiches, previewLocalImportPublication, publishLocalImportCandidates, type PublicationPreview } from '../imports/repository'
-import { clearLocalParserToken, connectLocalParser, localImportServiceClient, readLocalParserToken } from '../imports/localParserClient'
+import { localImportServiceClient, localParserLaunchUrl } from '../imports/localParserClient'
 import type { ImportCandidate, ImportRun } from '../imports/types'
 import type { CandidateFields } from '../imports/service'
 import { importCandidatesToCsv } from '../imports/csv'
@@ -12,11 +12,11 @@ import { hasCandidateWebsite, isReviewableImportRun, isEligibleForReview, isSele
 import { hasCurrentNoWebsiteCheck } from '../imports/websiteEvidence'
 
 const pageSize = 40
-const local = localImportServiceClient()
 
 export function ParserPage({ client, workspaceId, userId }: { client: SupabaseClient; workspaceId: string; userId: string }) {
   const [token, setToken] = useState('')
   const [connected, setConnected] = useState(false)
+  const local = useMemo(() => localImportServiceClient(client, workspaceId, userId, () => setConnected(false)), [client, workspaceId, userId])
   const [busy, setBusy] = useState(false)
   const [action, setAction] = useState('')
   const [error, setError] = useState<string | null>(null)
@@ -43,6 +43,7 @@ export function ParserPage({ client, workspaceId, userId }: { client: SupabaseCl
   const selectedRunId = useRef(run?.id)
   selectedRunId.current = run?.id
   const candidateRequest = useRef(0)
+  const launchRequest = useRef<AbortController | null>(null)
   const existingNiches = useMemo(() => [...new Set([...niches, niche].filter(Boolean))].sort(), [niches, niche])
 
   const loadRuns = useCallback(async (keepId?: string) => {
@@ -54,7 +55,7 @@ export function ParserPage({ client, workspaceId, userId }: { client: SupabaseCl
       const refreshed = next.find((item) => item.id === wanted) ?? await local.getRun(workspaceId, wanted)
       if (refreshed && selectedRunId.current === wanted) setRun(refreshed)
     }
-  }, [connected, workspaceId, run?.id])
+  }, [connected, workspaceId, run?.id, local])
 
   const loadCandidates = useCallback(async (runId: string, page = candidatePage, term = search) => {
     const request = ++candidateRequest.current
@@ -63,24 +64,29 @@ export function ParserPage({ client, workspaceId, userId }: { client: SupabaseCl
     setCandidates(result.items)
     setCandidateTotal(result.total)
     setCandidatePage(page)
-  }, [workspaceId, candidatePage, search])
+  }, [workspaceId, candidatePage, search, local])
 
   useEffect(() => {
     void getExistingNiches(client, workspaceId).then(setNiches).catch(() => setNiches([]))
   }, [client, workspaceId])
 
   useEffect(() => {
-    const saved = readLocalParserToken()
-    if (!saved) return
-    setToken(saved)
-    void local.health().then(() => setConnected(true)).catch((caught) => {
-      setConnected(false); clearLocalParserToken(); setError(getErrorMessage(caught))
-    })
-  }, [])
+    let active = true
+    if (local.readToken()) {
+      void local.health().then(() => { if (active) setConnected(true) }).catch((caught) => {
+        if (active) { setConnected(false); local.clearToken(); setError(getErrorMessage(caught)) }
+      })
+    }
+    return () => {
+      active = false
+      launchRequest.current?.abort()
+      launchRequest.current = null
+    }
+  }, [local])
 
   useEffect(() => {
     if (!connected) return
-    void loadRuns()
+    void loadRuns().catch((caught) => setError(getErrorMessage(caught)))
   }, [connected, loadRuns])
 
   const refreshSelected = useCallback(async (runId: string, page = candidatePage, term = search) => {
@@ -89,7 +95,7 @@ export function ParserPage({ client, workspaceId, userId }: { client: SupabaseCl
     await loadRuns(runId)
     await loadCandidates(runId, page, term)
     return refreshed
-  }, [workspaceId, candidatePage, search, loadCandidates, loadRuns])
+  }, [workspaceId, candidatePage, search, loadCandidates, loadRuns, local])
 
   useEffect(() => {
     if (!connected || !run || busy) return
@@ -118,13 +124,28 @@ export function ParserPage({ client, workspaceId, userId }: { client: SupabaseCl
     }
     const timer = window.setInterval(() => void refresh(), 20_000)
     return () => { cancelled = true; window.clearInterval(timer) }
-  }, [connected, workspaceId, run?.id, candidatePage, search, busy])
+  }, [connected, workspaceId, run?.id, candidatePage, search, busy, local])
 
   const connect = async (event: FormEvent) => {
     event.preventDefault(); setBusy(true); setError(null)
-    try { await connectLocalParser(token); setConnected(true) }
+    try { await local.connectManual(token); setToken(''); setConnected(true) }
     catch (caught) { setError(getErrorMessage(caught)) }
     finally { setBusy(false) }
+  }
+
+  const connectFromBrowser = async () => {
+    if (launchRequest.current) return
+    const controller = new AbortController()
+    launchRequest.current = controller
+    setBusy(true); setError(null)
+    try {
+      await local.connectFromBrowser(controller.signal)
+      if (!controller.signal.aborted) setConnected(true)
+    } catch (caught) {
+      if (!controller.signal.aborted) setError(getErrorMessage(caught))
+    } finally {
+      if (launchRequest.current === controller) { launchRequest.current = null; setBusy(false) }
+    }
   }
 
   const start = async (event: FormEvent) => {
@@ -354,12 +375,24 @@ export function ParserPage({ client, workspaceId, userId }: { client: SupabaseCl
 
     {!connected && <section className="parser-panel" aria-labelledby="parser-connection-title">
       <div className="parser-panel-heading"><div className="parser-panel-icon"><ShieldCheck /></div><div><h2 id="parser-connection-title">Подключить локальный сборщик</h2>
-        <p>Запустите Node.js процесс на этом компьютере и введите одноразовый токен из терминала</p></div></div>
-      <form className="parser-connect-form" onSubmit={(event) => void connect(event)}>
-        <label className="field"><span>Одноразовый токен подключения</span><input value={token} onChange={(event) => setToken(event.target.value)} autoComplete="off" spellCheck={false} required /></label>
-        <button className="button primary" disabled={busy}><ShieldCheck /> Подключить</button>
-      </form>
-      <p className="parser-note"><Info /> Процесс открывает видимое окно браузера, слушает только локальный компьютер и не получает пароль, токен или ключ Supabase.</p>
+        <p>Для первого запуска из браузера установите сборщик на этом компьютере.</p></div></div>
+      <div className="activity-actions">
+        <a className="button primary" href={localParserLaunchUrl} aria-disabled={busy} onClick={(event) => {
+          if (busy) event.preventDefault()
+          else void connectFromBrowser()
+        }}><Play /> {busy ? 'Подключаем…' : 'Запустить парсер'}</a>
+        <button className="button secondary" type="button" disabled={busy} onClick={() => void connectFromBrowser()}>
+          Подключить запущенный
+        </button>
+      </div>
+      <details>
+        <summary>Ввести токен вручную</summary>
+        <form className="parser-connect-form" onSubmit={(event) => void connect(event)}>
+          <label className="field"><span>Резервный токен подключения</span><input type="password" value={token} onChange={(event) => setToken(event.target.value)} autoComplete="off" spellCheck={false} required /></label>
+          <button className="button secondary" disabled={busy}><ShieldCheck /> Подключить</button>
+        </form>
+      </details>
+      <p className="parser-note"><Info /> Браузер может попросить открыть локальное приложение и разрешить доступ к локальному адресу.</p>
     </section>}
 
     {connected && <>

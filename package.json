@@ -10,6 +10,7 @@
     "preview": "vite preview",
     "test:preview": "node scripts/crm-test-preview.mjs --manual",
     "parser:local": "npm --prefix local-parser start",
+    "parser:install": "node scripts/install-parser-launcher.mjs",
     "typecheck": "tsc -b --pretty false",
     "test": "node --test tests/imports.test.mjs tests/publication.test.mjs && npm --prefix local-parser test && node --test tests/local-parser-api.test.mjs && node tests/parser.browser.mjs"
   },
