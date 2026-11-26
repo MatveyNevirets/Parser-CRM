@@ -51,8 +51,9 @@ const session = {
 const lead = (id, company_name, website, website_status = 'unknown', status = 'newLead') => ({
   id, company_name, website, website_status, status, workspace_id: workspaceId,
   niche: 'Кафе', priority: 'normal', phone: null, notes: null, yandex_maps_url: null,
-  next_action_at: '2026-11-20T00:00:00Z', created_at: '2026-10-20T00:00:00Z', updated_at: '2026-10-20T00:00:00Z',
+  next_action_at: null, created_at: '2026-10-20T00:00:00Z', updated_at: '2026-10-20T00:00:00Z',
   version: 1, is_deleted: false, archived_at: null, manually_queued_for_calls: false, excluded_from_automatic_calls: false,
+  has_contact_history: false,
 })
 const leads = [lead('1', 'Alpha', null), lead('2', 'Beta', 'example.com', 'unknown', 'waiting'),
   lead('3', 'Gamma', 'https://company.example', 'poorWebsite'),
@@ -135,11 +136,24 @@ await context.route('https://crm-regression.supabase.co/**', async (route) => {
     body = rows.filter((row) => row.lead_id === id).sort((a, b) => b.occurred_at.localeCompare(a.occurred_at))
   } else if (url.pathname.endsWith('/rpc/save_lead_call')) {
     const data = request.postDataJSON()
-    calls.push({ id: data.p_id, lead_id: data.p_lead_id, occurred_at: data.p_occurred_at, outcome: data.p_outcome,
-      went_well: data.p_went_well, went_poorly: data.p_went_poorly, notes: data.p_notes,
-      audio_mime: data.p_audio_mime, audio_duration_seconds: data.p_audio_duration })
+    const row = leads.find((lead) => lead.id === data.p_lead_id)
+    assert.equal(row.version, data.p_version)
+    if (data.p_occurred_at) {
+      calls.push({ id: data.p_id, lead_id: data.p_lead_id, occurred_at: data.p_occurred_at, outcome: data.p_outcome,
+        went_well: data.p_went_well, went_poorly: data.p_went_poorly, notes: data.p_notes,
+        audio_mime: data.p_audio_mime, audio_duration_seconds: data.p_audio_duration })
+      row.has_contact_history = true
+    }
     if (data.p_audio_base64) recordings.set(data.p_id, data.p_audio_base64)
-    body = null
+    if (data.p_outcome || data.p_return_to_all) {
+      row.status = { rejected: 'rejected', interested: 'inProgress', offer_sent: 'offer',
+        no_answer: 'waiting', call_later: 'waiting' }[data.p_outcome] ?? row.status
+      row.manually_queued_for_calls = false
+      row.excluded_from_automatic_calls = row.status === 'waiting' && !data.p_follow_up_at
+      row.next_action_at = data.p_follow_up_at ?? row.next_action_at
+    }
+    row.version++
+    body = row
   } else if (url.pathname.endsWith('/rpc/get_lead_call_audio')) {
     body = recordings.get(request.postDataJSON().p_call_id)
   } else if (url.pathname.endsWith('/rpc/attach_lead_call_audio')) {
@@ -155,9 +169,10 @@ await context.route('https://crm-regression.supabase.co/**', async (route) => {
     const row = leads.find((lead) => lead.id === data.p_lead_id)
     assert.equal(row.version, data.p_version)
     assert.equal(row.status, 'newLead')
-    Object.assign(row, { status: 'inProgress', version: row.version + 1 })
+    assert.equal(row.has_contact_history, false)
+    Object.assign(row, { status: 'inProgress', version: row.version + 1, has_contact_history: true })
     outreach.push({ id: data.p_id, lead_id: data.p_lead_id, kind: 'telegram_message', occurred_at: new Date().toISOString() })
-    body = null
+    body = row
   } else if (url.pathname.endsWith('/rpc/crm_employee_activity')) {
     const target = request.postDataJSON().p_user_id
     const mine = target === userId
@@ -215,9 +230,11 @@ await context.route('https://crm-regression.supabase.co/**', async (route) => {
     body = { recorded: 39, additional: 16, applied: reconciliation !== null }
   } else if (url.pathname.endsWith('/rpc/crm_sales_statistics')) {
     const active = leads.filter((lead) => !lead.archived_at)
-    const queue = active.filter((lead) => lead.manually_queued_for_calls || (lead.status === 'waiting' && !lead.excluded_from_automatic_calls))
+    const queue = active.filter((lead) => lead.status !== 'rejected' && (lead.manually_queued_for_calls
+      || (lead.status === 'waiting' && !lead.excluded_from_automatic_calls
+        && (!lead.next_action_at || Date.parse(lead.next_action_at) <= Date.now()))))
     const newNormal = active.filter((lead) => lead.priority === 'normal' && lead.status === 'newLead')
-    body = { total: newNormal.length, mailing: newNormal.filter((lead) => !queue.includes(lead)).length,
+    body = { total: newNormal.length, mailing: newNormal.filter((lead) => !lead.has_contact_history && !queue.includes(lead)).length,
       archived: leads.length - active.length, calls_queue: queue.length,
       rejected_or_hidden: leads.filter((lead) => lead.archived_at || lead.status === 'rejected').length,
       messaged: new Set(outreach.map((event) => event.lead_id)).size,
@@ -332,10 +349,14 @@ async function salesWorkflows() {
   await status().selectOption('newLead')
   await save()
   await showMailing()
+  await rows(['Epsilon'])
+  await showAll()
   await open('Alpha')
+  assert.equal(await dialog.getByRole('button', { name: 'Отметить сообщение' }).count(), 0)
   await save('Прозвонить')
   await page.getByText('Лид добавлен в список прозвонов.').waitFor()
   assert.equal(leads[0].status, 'waiting')
+  await showMailing()
   await rows(['Epsilon'])
   await showAll()
   await open('Alpha')
@@ -387,8 +408,16 @@ async function salesWorkflows() {
   await dialog.getByRole('button', { name: 'Сохранить звонок', exact: true }).click()
   await dialog.getByText('Звонок сохранён.').waitFor()
   await dialog.getByText('Перезвонить по запросу', { exact: true }).waitFor()
+  assert.equal(leads[0].status, 'inProgress')
+  await rows(['Beta'])
   assert.ok(calls[0].audio_duration_seconds >= 1)
   assert.ok(Buffer.from(recordings.get(calls[0].id), 'base64').length > 100)
+  await close()
+  await showAll()
+  await open('Alpha')
+  await save('Прозвонить')
+  await showCalls()
+  await open('Alpha')
 
   const fileInput = dialog.getByLabel('Загрузить аудио')
   await fileInput.setInputFiles({ name: 'wrong.wav', mimeType: 'audio/wav', buffer: Buffer.alloc(44) })
@@ -397,7 +426,7 @@ async function salesWorkflows() {
   const audioFile = { name: 'call.wav', mimeType: 'audio/wav', buffer: wav }
   await fileInput.setInputFiles(audioFile)
   await dialog.getByText('Файл готов к сохранению.').waitFor()
-  await dialog.getByRole('button', { name: 'Сохранить и дальше' }).click()
+  await dialog.getByRole('button', { name: 'Сохранить данные и дальше' }).click()
   await dialog.getByRole('heading', { name: 'Beta' }).waitFor()
   assert.equal(decodeURIComponent(await dialog.getByRole('link', { name: 'Найти в 2ГИС' }).getAttribute('href')),
     'https://2gis.ru/search/Beta Волгоград ул. Мира, 10')
@@ -405,15 +434,24 @@ async function salesWorkflows() {
 
   await open('Alpha')
   await dialog.getByLabel('Результат звонка').selectOption('no_answer')
+  const followUp = await page.evaluate(() => {
+    const date = new Date(Date.now() + 24 * 60 * 60_000)
+    return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
+  })
+  await dialog.getByLabel('Когда перезвонить').fill(followUp)
   await dialog.getByRole('button', { name: 'Сохранить звонок', exact: true }).click()
   const noAnswer = dialog.locator('.call-history-item').filter({ hasText: 'Не дозвонился' })
   await noAnswer.getByLabel('Прикрепить аудио').setInputFiles(audioFile)
   await noAnswer.getByText('Аудио прикреплено.').waitFor()
+  assert.equal(leads[0].status, 'waiting')
+  assert.ok(leads[0].next_action_at)
   await close()
   await page.reload()
   await showCalls()
-  await rows(['Alpha', 'Beta'])
+  await rows(['Beta'])
+  await showAll()
   await open('Alpha')
+  await dialog.getByRole('button', { name: 'История звонков' }).click()
   await dialog.getByText('Заинтересован', { exact: true }).last().waitFor()
   assert.equal(await dialog.locator('.call-history-item').count(), 3)
   const recorded = dialog.locator('.call-history-item').filter({ hasText: 'Перезвонить по запросу' })
@@ -462,24 +500,29 @@ async function salesWorkflows() {
   await page.getByRole('button', { name: 'Лиды', exact: true }).click()
   await rows(['Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon'])
   await showCalls()
-  await rows(['Alpha', 'Beta'])
+  await rows(['Beta'])
   await open('Beta')
   await dialog.getByLabel('Общие заметки').fill('Заметки перед возвратом')
   await dialog.getByRole('button', { name: 'Вернуть в общее' }).click()
   await page.getByText('Лид возвращён в общий список.').waitFor()
-  assert.equal(leads[1].status, 'newLead')
+  assert.equal(leads[1].status, 'waiting')
+  assert.equal(leads[1].excluded_from_automatic_calls, true)
   assert.equal(calls.filter((call) => call.lead_id === leads[1].id && call.notes === 'Заметки перед возвратом').length, 1)
   await rows(['Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon'])
   await page.reload()
+  await showAll()
+  await open('Alpha')
+  await save('Прозвонить')
   await showCalls()
   await rows(['Alpha'])
   await open('Alpha')
   await dialog.getByRole('button', { name: 'Вернуть в общее' }).click()
   await page.getByText('Лид возвращён в общий список.').waitFor()
   assert.equal(leads[0].manually_queued_for_calls, false)
-  assert.equal(leads[0].status, 'newLead')
+  assert.equal(leads[0].status, 'waiting')
+  assert.equal(leads[0].excluded_from_automatic_calls, true)
   await showMailing()
-  await rows(['Alpha', 'Beta', 'Epsilon'])
+  await rows(['Epsilon'])
   console.log('PASS: Telegram links, legacy status, queues, archive, statistics, recording, uploads, playback, download and reload')
 }
 

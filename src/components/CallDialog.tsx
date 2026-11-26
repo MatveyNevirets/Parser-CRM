@@ -8,13 +8,13 @@ import {
   audioExtensions, callOutcomes, decodeAudio, encodeAudio, formatDate, formatDuration,
   readAudioFile, toLocalInput, type CallAudio, type CallOutcome, type LeadCall,
 } from '../lib/sales'
-import { statusLabels, type Lead } from '../types'
+import { isCallLead, statusLabels, type Lead } from '../types'
 
 const audioAccept = '.webm,.ogg,.oga,.m4a,.mp4,.wav,.mp3,audio/*'
 
 function newDraft() {
   return { id: crypto.randomUUID(), occurredAt: toLocalInput(new Date().toISOString(), true),
-    outcome: '' as CallOutcome | '', well: '', poorly: '', notes: '' }
+    outcome: '' as CallOutcome | '', followUpAt: '', well: '', poorly: '', notes: '' }
 }
 
 function twoGisLink(lead: Lead) {
@@ -26,12 +26,13 @@ function twoGisLink(lead: Lead) {
   return { href: `https://2gis.ru/search/${encodeURIComponent(query)}`, label: 'Найти в 2ГИС' }
 }
 
-export function CallDialog({ client, lead, onClose, onNext, onReturnToAll, historyOnly = false }: {
+export function CallDialog({ client, lead, onClose, onNext, onSaved, onReturnToAll, historyOnly = false }: {
   client: SupabaseClient; lead: Lead; onClose: () => void; onNext?: () => void
-  onReturnToAll?: (lead: Lead) => Promise<void>; historyOnly?: boolean
+  onSaved: (lead: Lead) => void; onReturnToAll?: () => void; historyOnly?: boolean
 }) {
   const history = useLeadHistory<LeadCall>(client, 'lead_calls', lead.id)
   const [draft, setDraft] = useState(newDraft)
+  const [expectedVersion, setExpectedVersion] = useState(lead.version)
   const [audio, setAudio] = useState<CallAudio | null>(null)
   const [busy, setBusy] = useState(false)
   const [reading, setReading] = useState(false)
@@ -46,6 +47,8 @@ export function CallDialog({ client, lead, onClose, onNext, onReturnToAll, histo
   const hasContent = Boolean(draft.outcome || draft.well.trim() || draft.poorly.trim() || draft.notes.trim() || audio)
   const locked = busy || reading || recorder.state !== 'idle'
   const unsaved = hasContent || locked
+  const needsFollowUp = draft.outcome === 'no_answer' || draft.outcome === 'call_later'
+  const inQueue = !historyOnly && isCallLead(lead)
   const twoGis = twoGisLink(lead)
 
   useEffect(() => {
@@ -76,21 +79,28 @@ export function CallDialog({ client, lead, onClose, onNext, onReturnToAll, histo
   const save = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     const action = (event.nativeEvent as SubmitEvent).submitter?.getAttribute('value')
-    if (locked || (!hasContent && action !== 'return')) return
+    const returnToAll = action === 'return'
+    if (locked || (!hasContent && !returnToAll)) return
     setBusy(true); setError(''); setNotice('')
     try {
+      const { data, error: failure } = await withTimeout(client.rpc('save_lead_call', {
+        p_lead_id: lead.id, p_id: draft.id, p_version: expectedVersion,
+        p_occurred_at: hasContent ? new Date(draft.occurredAt).toISOString() : null,
+        p_outcome: draft.outcome || null, p_went_well: draft.well.trim(), p_went_poorly: draft.poorly.trim(), p_notes: draft.notes.trim(),
+        p_audio_mime: audio?.mime ?? null, p_audio_duration: audio?.duration ?? null,
+        p_audio_base64: audio ? await encodeAudio(audio.blob) : null,
+        p_follow_up_at: needsFollowUp && draft.followUpAt ? new Date(draft.followUpAt).toISOString() : null,
+        p_return_to_all: returnToAll,
+      }), 60_000)
+      if (failure) throw failure
+      const updated = data as Lead
+      setExpectedVersion(updated.version)
+      onSaved(updated)
       if (hasContent) {
-        const { error: failure } = await withTimeout(client.rpc('save_lead_call', {
-          p_lead_id: lead.id, p_id: draft.id, p_occurred_at: new Date(draft.occurredAt).toISOString(),
-          p_outcome: draft.outcome || null, p_went_well: draft.well.trim(), p_went_poorly: draft.poorly.trim(), p_notes: draft.notes.trim(),
-          p_audio_mime: audio?.mime ?? null, p_audio_duration: audio?.duration ?? null,
-          p_audio_base64: audio ? await encodeAudio(audio.blob) : null,
-        }), 60_000)
-        if (failure) throw failure
         setDraft(newDraft()); setAudio(null); setNotice('Звонок сохранён.'); history.refresh()
       }
-      if (action === 'next' && onNext) onNext()
-      if (action === 'return' && onReturnToAll) await onReturnToAll(lead)
+      if (action === 'next') onNext?.()
+      if (returnToAll) onReturnToAll?.()
     } catch (failure) { setError(getErrorMessage(failure)) }
     finally { setBusy(false) }
   }
@@ -101,7 +111,7 @@ export function CallDialog({ client, lead, onClose, onNext, onReturnToAll, histo
       <h2 id="call-dialog-title">{lead.company_name}</h2>
       <p className="muted">{[lead.niche, lead.city, lead.address, statusLabels[lead.status]].filter(Boolean).join(' · ')}</p>
       <div className="call-contact">
-        {!historyOnly && <>
+        {inQueue && <>
           <strong>{lead.phone || 'Телефон не указан'}</strong>
           <button className="button secondary" disabled={!lead.phone} onClick={() => void copy()}><Copy /> Копировать номер</button>
         </>}
@@ -109,7 +119,8 @@ export function CallDialog({ client, lead, onClose, onNext, onReturnToAll, histo
         {copyStatus && <small role="status">{copyStatus}</small>}
       </div>
       {!historyOnly && lead.notes && <details className="lead-call-notes"><summary>Заметки о компании</summary><p>{lead.notes}</p></details>}
-      {!historyOnly && <form className="lead-form" onSubmit={(event) => void save(event)}>
+      {notice && <p className="success-note" role="status">{notice}</p>}
+      {!historyOnly && (inQueue || unsaved) && <form className="lead-form" onSubmit={(event) => void save(event)}>
         <div className="form-grid">
           <label className="field"><span>Результат звонка</span><select value={draft.outcome} disabled={busy}
             onChange={(event) => setDraft({ ...draft, outcome: event.target.value as CallOutcome | '' })}>
@@ -117,6 +128,8 @@ export function CallDialog({ client, lead, onClose, onNext, onReturnToAll, histo
           </select></label>
           <label className="field"><span>Дата и время</span><input type="datetime-local" step="1" required value={draft.occurredAt} disabled={busy}
             onChange={(event) => setDraft({ ...draft, occurredAt: event.target.value })} /></label>
+          {needsFollowUp && <label className="field"><span>Когда перезвонить</span><input type="datetime-local" required value={draft.followUpAt} disabled={busy}
+            onChange={(event) => setDraft({ ...draft, followUpAt: event.target.value })} /></label>}
         </div>
         <div className="activity-section audio-section">
           <h3>Аудиозапись</h3>
@@ -154,12 +167,16 @@ export function CallDialog({ client, lead, onClose, onNext, onReturnToAll, histo
           <CallNote label="Что было плохо" value={draft.poorly} disabled={busy} onChange={(value) => setDraft({ ...draft, poorly: value })} />
         </div>
         <CallNote label="Общие заметки" value={draft.notes} disabled={busy} onChange={(value) => setDraft({ ...draft, notes: value })} />
-        {notice && <p className="success-note" role="status">{notice}</p>}
+        {hasContent && !draft.outcome && <p className="muted">Для завершения прозвона выберите результат звонка.</p>}
         {error && <div className="error-box" role="alert">{error}</div>}
         <div className="modal-actions">
           {onNext && !unsaved && <button className="button secondary" type="button" onClick={onNext}>Следующий лид <ArrowRight /></button>}
-          <button className="button primary" disabled={locked || !hasContent}>{busy ? 'Сохраняем…' : 'Сохранить звонок'}</button>
-          {onNext && hasContent && <button className="button secondary" value="next" disabled={locked}>Сохранить и дальше <ArrowRight /></button>}
+          <button className="button primary" disabled={locked || !hasContent}>
+            {busy ? 'Сохраняем…' : draft.outcome ? 'Сохранить звонок' : 'Сохранить данные звонка'}
+          </button>
+          {onNext && hasContent && <button className="button secondary" value="next" disabled={locked}>
+            {draft.outcome ? 'Сохранить и дальше' : 'Сохранить данные и дальше'} <ArrowRight />
+          </button>}
           {onReturnToAll && <button className="button secondary" value="return" disabled={locked} formNoValidate={!hasContent}>Вернуть в общее</button>}
         </div>
       </form>}

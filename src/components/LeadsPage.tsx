@@ -23,13 +23,14 @@ export function LeadsPage(props: LeadsProps) {
     : view === 'mailing' ? mailingFilters : view === 'calls' ? callsFilters : emptyFilters
   const setFilters = view === 'all' ? setSavedFilters : view === 'mailing' ? setMailingFilters : setCallsFilters
   const [editing, setEditing] = useState<Lead | 'new' | null>(null)
-  const [viewing, setViewing] = useState<Lead | null>(null)
+  const [viewingId, setViewing] = useState<string | null>(null)
   const [confirmArchive, setConfirmArchive] = useState(false)
   const [callLead, setCallLead] = useState<{ lead: Lead; historyOnly: boolean } | null>(null)
   const [deleting, setDeleting] = useState<Lead | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [notice, setNotice] = useState('')
   const [actionBusy, setActionBusy] = useState(false)
+  const viewing = props.leads.find((lead) => lead.id === viewingId)
   const groups = useMemo(() => ({
     all: props.leads.filter((lead) => !lead.archived_at),
     mailing: props.leads.filter(isMailingLead),
@@ -70,26 +71,26 @@ export function LeadsPage(props: LeadsProps) {
     finally { setActionBusy(false) }
   }
   const markMessage = async (lead: Lead, id: string) => {
-    const { error } = await withTimeout(props.client.rpc('mark_mailing_message', {
+    const { data, error } = await withTimeout(props.client.rpc('mark_mailing_message', {
       p_lead_id: lead.id, p_id: id, p_version: lead.version,
     }))
     if (error) throw error
-    await props.refresh()
+    if (data) syncLead(data as Lead)
+    else await props.refresh()
+  }
+  const syncLead = (lead: Lead) => {
+    props.applyLeadUpdate(lead)
+    void props.refresh()
   }
   const open = (lead: Lead) => {
-    setActionError(null); setNotice('')
+    setActionError(null); setNotice(''); setConfirmArchive(false)
     if (view === 'calls') setCallLead({ lead, historyOnly: false })
-    else setViewing(lead)
+    else setViewing(lead.id)
   }
   const callPosition = callLead ? filtered.findIndex((lead) => lead.id === callLead.lead.id) : -1
   const nextCall = view === 'calls' && callPosition >= 0 ? filtered[callPosition + 1] : undefined
   const openTab = (next: typeof tab) => { setTab(next); setQuery(''); setNotice('') }
-  const returnToAll = async (lead: Lead) => {
-    await props.updateLead(lead, {
-      status: 'newLead',
-      manually_queued_for_calls: false,
-      excluded_from_automatic_calls: false,
-    })
+  const returnToAll = () => {
     setCallLead(null)
     openTab('all')
     setNotice('Лид возвращён в общий список.')
@@ -166,6 +167,7 @@ export function LeadsPage(props: LeadsProps) {
     {callLead && <CallDialog key={callLead.lead.id} client={props.client}
       lead={props.leads.find((lead) => lead.id === callLead.lead.id) ?? callLead.lead}
       historyOnly={callLead.historyOnly} onClose={() => setCallLead(null)}
+      onSaved={syncLead}
       onReturnToAll={callLead.historyOnly ? undefined : returnToAll}
       onNext={nextCall ? () => setCallLead({ lead: nextCall, historyOnly: false }) : undefined} />}
     {deleting && <ConfirmDialog title="Удалить лид?" busy={actionBusy} error={actionError}
@@ -175,7 +177,7 @@ export function LeadsPage(props: LeadsProps) {
 }
 
 function isMailingLead(lead: Lead) {
-  return !lead.archived_at && !isCallLead(lead) && lead.status === 'newLead' && lead.priority === 'normal'
+  return !lead.archived_at && !lead.has_contact_history && !isCallLead(lead) && lead.status === 'newLead' && lead.priority === 'normal'
 }
 
 interface SavedLeadFilters { niche: string; status: LeadStatus | ''; priority: LeadPriority | ''; website: '' | 'hasWebsite' | 'noWebsite' }
@@ -257,6 +259,7 @@ function LeadDetails({ client, lead, busy, error, onClose, onEdit, onRestore, on
       <Detail label="Сайт" value={lead.website} link /><Detail label="Статус сайта" value={websiteStatusLabels[lead.website_status]} />
       <Detail label={sourceLabel(lead)} value={lead.source_url ?? lead.yandex_maps_url} link /><Detail label="Статус лида" value={statusLabels[lead.status]} />
       <Detail label="Приоритет" value={priorityLabels[lead.priority]} /><Detail label="Адрес" value={[lead.city, lead.address].filter(Boolean).join(', ')} />
+      {lead.next_action_at && <Detail label="Следующее действие" value={formatDate(lead.next_action_at)} />}
       <Detail label="Заметки" value={lead.notes} wide /></div>
     <div className="activity-actions">
       {phone ? <a className="button secondary" href={`https://t.me/${phone}`} target="_blank" rel="noopener noreferrer"><Send /> Проверить Telegram</a>
@@ -266,8 +269,8 @@ function LeadDetails({ client, lead, busy, error, onClose, onEdit, onRestore, on
     <p>{phone ? 'Профиль откроется, если это разрешено настройками Telegram.' : 'Для проверки Telegram нужен корректный российский номер.'}</p>
     {!lead.archived_at && <div className="activity-actions">
       {isMailingLead(lead) && <button className="button primary" disabled={busy} onClick={() => onMessage(messageId)}>Отметить сообщение</button>}
-      <button className="button secondary" disabled={busy || lead.manually_queued_for_calls} onClick={onQueue}><Phone />
-        {lead.manually_queued_for_calls ? 'Уже на прозвоне' : 'Прозвонить'}</button>
+      {lead.status !== 'rejected' && <button className="button secondary" disabled={busy || lead.manually_queued_for_calls} onClick={onQueue}><Phone />
+        {lead.manually_queued_for_calls ? 'Уже на прозвоне' : 'Прозвонить'}</button>}
       <button className="button danger-button" disabled={busy} onClick={onArchive}>Убрать</button>
     </div>}
     <OutreachHistory client={client} leadId={lead.id} />

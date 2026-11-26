@@ -41,7 +41,16 @@ export function useLeads(client: SupabaseClient, workspaceId: string) {
             if (data.length < 500) break
           }
           result.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
-          if (mounted.current) { setLeads(result); setError(null) }
+          if (mounted.current) {
+            setLeads((current) => {
+              const byId = new Map(current.map((lead) => [lead.id, lead]))
+              return result.map((lead) => {
+                const previous = byId.get(lead.id)
+                return previous && previous.version > lead.version ? previous : lead
+              })
+            })
+            setError(null)
+          }
         } catch (caught) {
           if (mounted.current) setError(getErrorMessage(caught))
         } finally {
@@ -107,5 +116,9 @@ export function useLeads(client: SupabaseClient, workspaceId: string) {
     if (!data?.length) throw new LeadConflictError()
   }, [client, workspaceId, refresh])
 
-  return { leads, loading, error, realtimeConnected, refresh, addLead, updateLead, deleteLead }
+  const applyLeadUpdate = useCallback((updated: Lead) => {
+    setLeads((current) => current.map((lead) => lead.id === updated.id && lead.version <= updated.version ? updated : lead))
+  }, [])
+
+  return { leads, loading, error, realtimeConnected, refresh, addLead, updateLead, deleteLead, applyLeadUpdate }
 }

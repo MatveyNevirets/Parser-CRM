@@ -30,11 +30,13 @@ export interface Lead {
   archived_at: string | null
   manually_queued_for_calls: boolean
   excluded_from_automatic_calls: boolean
+  has_contact_history: boolean
 }
 
 export function isCallLead(lead: Lead): boolean {
-  return !lead.archived_at && (lead.manually_queued_for_calls
-    || (lead.status === 'waiting' && !lead.excluded_from_automatic_calls))
+  return !lead.archived_at && lead.status !== 'rejected' && (lead.manually_queued_for_calls
+    || (lead.status === 'waiting' && !lead.excluded_from_automatic_calls
+      && (!lead.next_action_at || Date.parse(lead.next_action_at) <= Date.now())))
 }
 
 export type LeadDraft = Pick<Lead,

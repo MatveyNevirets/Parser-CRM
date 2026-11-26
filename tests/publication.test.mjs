@@ -64,6 +64,87 @@ test('import migration installs on a CRM without the optional parser migrations 
   } finally { await db.close() }
 })
 
+test('call results and contact history keep processed leads out of the work queues', async () => {
+  const db = new PGlite()
+  const actor = randomUUID()
+  const migration = '202611260001_contact_queues.sql'
+  try {
+    await bootstrap(db)
+    const files = (await readdir(migrations)).filter((name) => name.endsWith('.sql')).sort()
+    for (const file of files.filter((name) => name < migration)) await apply(db, file)
+    await db.query('insert into auth.users(id) values ($1)', [actor])
+    await db.query("select set_config('request.jwt.claim.sub', $1, false)", [actor])
+    await db.exec('set role authenticated')
+    const team = (await db.query("select public.create_workspace('Очереди') as id")).rows[0].id
+    const add = async (name, status = 'waiting') => (await db.query(
+      'insert into public.leads(workspace_id, company_name, niche, status) values ($1, $2, $3, $4) returning *',
+      [team, name, 'Кафе', status],
+    )).rows[0]
+    const get = async (id) => (await db.query('select * from public.leads where id = $1', [id])).rows[0]
+    const stats = async () => (await db.query('select public.crm_sales_statistics($1) data', [team])).rows[0].data
+    const mark = (lead) => db.query('select public.mark_mailing_message($1, $2, $3)', [lead.id, randomUUID(), lead.version])
+    const historical = await add('Исторический отказ')
+    const requeued = await add('Явно возвращён на прозвон')
+    const messaged = await add('Ранее отправили сообщение', 'newLead')
+    for (const lead of [historical, requeued]) {
+      await db.query("select public.save_lead_call($1, $2, now(), 'rejected', '', '', '', null, null, null)",
+        [lead.id, randomUUID()])
+    }
+    await db.query('update public.leads set manually_queued_for_calls = true where id = $1', [requeued.id])
+    await mark(messaged)
+    await db.query("update public.leads set status = 'newLead' where id = $1", [messaged.id])
+    await db.exec('reset role')
+    await db.query("update public.lead_calls c set created_at = l.updated_at - interval '1 minute' from public.leads l where c.lead_id = l.id and l.id = $1",
+      [requeued.id])
+    await apply(db, migration)
+    await db.exec('set role authenticated')
+    assert.equal((await get(historical.id)).status, 'rejected')
+    assert.equal((await get(requeued.id)).manually_queued_for_calls, true)
+    const previouslyMessaged = await get(messaged.id)
+    assert.equal(previouslyMessaged.has_contact_history, true)
+    assert.equal((await stats()).mailing, 0)
+    assert.equal((await stats()).calls_queue, 1)
+    await assert.rejects(() => mark(previouslyMessaged), /вышла из рассылки/)
+
+    const occurredAt = new Date().toISOString()
+    const followUpAt = new Date(Date.now() + 86_400_000).toISOString()
+    const save = async (lead, { id = randomUUID(), outcome, followUp = null, returnToAll = false, notes = '' } = {}) =>
+      (await db.query('select public.save_lead_call($1, $2, $3, $4, $5, $6, $7, null, null, null, $8, $9, $10) as lead',
+        [lead.id, id, occurredAt, outcome ?? null, '', '', notes, lead.version, followUp, returnToAll])).rows[0].lead
+    const refused = await add('Отказ')
+    const id = randomUUID()
+    const result = await save(refused, { id, outcome: 'rejected' })
+    assert.equal(result.status, 'rejected')
+    assert.equal(result.has_contact_history, true)
+    assert.equal(result.version, refused.version + 1)
+    assert.deepEqual(await save(refused, { id, outcome: 'rejected' }), result)
+    await assert.rejects(() => save(refused, { outcome: 'interested' }), /вышла из прозвона/)
+    assert.equal((await db.query('select id from public.lead_calls where lead_id = $1', [refused.id])).rows.length, 1)
+
+    for (const [outcome, status] of [['interested', 'inProgress'], ['offer_sent', 'offer']]) {
+      const lead = await add(outcome)
+      assert.equal((await save(lead, { outcome })).status, status)
+    }
+    const deferred = await add('Перезвонить')
+    await assert.rejects(() => save(deferred, { outcome: 'no_answer' }), /время перезвона/)
+    const scheduled = await save(deferred, { outcome: 'call_later', followUp: followUpAt })
+    assert.equal(new Date(scheduled.next_action_at).toISOString(), followUpAt)
+    assert.equal((await stats()).calls_queue, 1)
+    await assert.rejects(() => save(scheduled, { outcome: 'interested' }), /вышла из прозвона/)
+    await db.query("update public.leads set next_action_at = now() - interval '1 minute' where id = $1", [deferred.id])
+    assert.equal((await stats()).calls_queue, 2)
+
+    const returned = await save(await get(requeued.id), { returnToAll: true, notes: 'Сохранить при возврате' })
+    assert.equal(returned.status, 'waiting')
+    assert.equal(returned.manually_queued_for_calls, false)
+    assert.equal(returned.excluded_from_automatic_calls, true)
+    await db.query("update public.leads set status = 'newLead' where id = $1", [returned.id])
+    const reopened = await get(returned.id)
+    await assert.rejects(() => mark(reopened), /вышла из рассылки/)
+    assert.equal((await stats()).mailing, 0)
+  } finally { await db.close() }
+})
+
 test('parser publication and sales workflows in PostgreSQL', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'pahota-sales-postgres-'))
   let db = new PGlite(directory)
@@ -506,18 +587,18 @@ test('parser publication and sales workflows in PostgreSQL', async (t) => {
         await db.query('select public.log_lead_outreach($1,$2,$3)', [manual, id, kind])
       }
       await db.exec('set role authenticated')
-      assert.deepEqual(await stats(), { total: 1, mailing: 1, calls_queue: 1, archived: 1,
+      assert.deepEqual(await stats(), { total: 1, mailing: 0, calls_queue: 0, archived: 1,
         rejected_or_hidden: 2, messaged: 1, offers: 1, waiting: 0, calls_made: 3, interested: 1 })
       await db.close()
       db = new PGlite(directory)
       await db.query("select set_config('request.jwt.claim.sub', $1, false)", [teammate])
       await db.exec('set role authenticated')
       assert.equal((await stats()).archived, 1)
-      assert.equal((await stats()).calls_queue, 1)
+      assert.equal((await stats()).calls_queue, 0)
       assert.equal((await db.query('select notes from public.lead_calls where lead_id = $1', [manual])).rows.length, 3)
       for (const id of [audioCall, resultCall]) assert.deepEqual(Buffer.from((await download(id)).rows[0].data, 'base64'), audio)
       await db.query('update public.leads set archived_at = null where id = $1', [archived])
-      assert.equal((await stats()).mailing, 1)
+      assert.equal((await stats()).mailing, 0)
       await db.query("select set_config('request.jwt.claim.sub', $1, false)", [outsider])
       assert.equal((await stats()).total, 0)
       assert.equal((await download(audioCall)).rows[0].data, null)
