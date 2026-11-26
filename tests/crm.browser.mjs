@@ -10,6 +10,11 @@ import { chromium } from '../local-parser/node_modules/playwright/index.mjs'
 const baseURL = process.env.CRM_TEST_URL ?? 'http://127.0.0.1:5175'
 const baseline = process.argv.includes('--baseline')
 const headed = process.argv.includes('--headed')
+const manual = process.argv.includes('--manual')
+const checkPreview = process.argv.includes('--check')
+const mockOrigin = 'https://crm-regression.supabase.co'
+const previewOrigin = new URL(baseURL).origin
+if (manual && new URL(baseURL).hostname !== '127.0.0.1') throw new Error('The test preview must run on 127.0.0.1.')
 let nativeBrowser
 let browser
 if (headed) {
@@ -29,11 +34,12 @@ if (headed) {
     nativeBrowser.on('exit', (code) => reject(new Error(`Chromium exited: ${code}`)))
   })
   browser = await chromium.connectOverCDP(endpointURL, { noDefaults: true })
-} else browser = await chromium.launch({ headless: true, args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] })
-const context = headed ? browser.contexts()[0] : await browser.newContext()
+} else browser = await chromium.launch({ headless: !manual || checkPreview,
+  args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] })
+const context = headed ? browser.contexts()[0] : await browser.newContext({ serviceWorkers: 'block' })
 const page = await context.newPage()
 page.setDefaultTimeout(10_000)
-await page.clock.install()
+if (!manual) await page.clock.install()
 const errors = []
 const consoleMessages = []
 const requests = []
@@ -42,12 +48,18 @@ page.on('console', (message) => consoleMessages.push(message.text()))
 page.on('request', (request) => requests.push({ url: request.url(), type: request.resourceType() }))
 const userId = '00000000-0000-4000-8000-000000000001'
 const workspaceId = '00000000-0000-4000-8000-000000000002'
-const session = {
-  access_token: `eyJhbGciOiJIUzI1NiJ9.${Buffer.from(JSON.stringify({ sub: userId, exp: Math.floor(Date.now() / 1000) + 3600, role: 'authenticated' })).toString('base64url')}.test`,
-  refresh_token: 'test-refresh-token', token_type: 'bearer', expires_in: 3600,
-  expires_at: Math.floor(Date.now() / 1000) + 3600,
-  user: { id: userId, email: 'regression@example.test', aud: 'authenticated', role: 'authenticated' },
+const ownerAvatar = `${mockOrigin}/avatars/owner.png`
+const missingAvatar = `${mockOrigin}/avatars/missing.png`
+function testSession(id, email, metadata = {}) {
+  const expiresAt = Math.floor(Date.now() / 1000) + 3600
+  const claims = Buffer.from(JSON.stringify({ sub: id, exp: expiresAt, role: 'authenticated' })).toString('base64url')
+  return {
+    access_token: `eyJhbGciOiJIUzI1NiJ9.${claims}.test`,
+    refresh_token: id, token_type: 'bearer', expires_in: 3600, expires_at: expiresAt,
+    user: { id, email, aud: 'authenticated', role: 'authenticated', user_metadata: metadata },
+  }
 }
+const session = testSession(userId, manual ? 'owner@example.test' : 'regression@example.test', { picture: ownerAvatar })
 const lead = (id, company_name, website, website_status = 'unknown', status = 'newLead') => ({
   id, company_name, website, website_status, status, workspace_id: workspaceId,
   niche: 'Кафе', priority: 'normal', phone: null, notes: null, yandex_maps_url: null,
@@ -67,10 +79,15 @@ leads[3].yandex_maps_url = 'https://yandex.ru/maps/org/1234'
 const calls = []
 const outreach = []
 const employeeId = '00000000-0000-4000-8000-000000000003'
-const employeeLogin = 'employee@example.test'
+const teammateId = '00000000-0000-4000-8000-000000000004'
+const employeeLogin = manual ? 'staff@example.test' : 'employee@example.test'
+const staffSession = testSession(employeeId, employeeLogin)
+const accounts = manual ? [session, staffSession] : [session]
 const earnings = []
 const activityCorrections = []
 let workspaceOwner = userId
+const memberRoles = new Map()
+const roleOf = (id) => id === workspaceOwner ? 'admin' : memberRoles.get(id) ?? 'employee'
 let reconciliation = null
 const analyticsToday = '2024-02-29'
 const periodTotals = (value) => ({ day: value, week: value, month: value, year: value, total: value })
@@ -81,23 +98,43 @@ const analytics = (messages, payments) => ({
 })
 const recordings = new Map()
 const counts = { workspace: 0, leads: 0, writes: 0 }
-const testPassword = 'regression-test-password'
+const testPassword = manual ? 'demo1234' : 'regression-test-password'
 const unavailablePassword = 'simulate-auth-outage'
 let passwordAttempts = 0
 let failNextWorkspaceLoad = false
-await context.route('https://crm-regression.supabase.co/**', async (route) => {
+if (manual) {
+  const fontHosts = new Set(['fonts.googleapis.com', 'fonts.gstatic.com'])
+  await context.route('**/*', (route) => {
+    const url = new URL(route.request().url())
+    return url.origin === previewOrigin || (url.protocol === 'https:' && fontHosts.has(url.hostname))
+      ? route.continue() : route.abort()
+  })
+  await context.routeWebSocket('**/*', (socket) => socket.close())
+}
+await context.route(`${mockOrigin}/**`, async (route) => {
   const request = route.request()
   const url = new URL(request.url())
+  const actor = accounts.find((account) => request.headers().authorization === `Bearer ${account.access_token}`)?.user.id ?? userId
+  if (url.href === ownerAvatar) {
+    await route.fulfill({ contentType: 'image/png', body: Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAxUlEQVR4nO3XwRHDIAxEUbfkOtKCG/cpFaQHV+BEUhYWzJ/Rnf8ugLbz8556NnsBAHcBAHcBAHcBAHcBAHcBAHfBiID9eN3NBIAv9S0MSsDP9BYMAKV6oUEDKNSrDAAAAAAAAIDLIDmXv9CTAEGG9jg2MvcAcA+3UD59rJe4nK5i1AGS9P8ZRYC8vmxIAxqllxmLATrUZw0JQLf6lCEK6FwfN6wBsNQHDQAAAAAAAACA4QHT/4WeAJh+H+hsiCctthMPCLgABo8rH4/IdfYAAAAASUVORK5CYII=', 'base64') })
+    return
+  }
+  if (url.href === missingAvatar) {
+    await route.fulfill({ status: 404 })
+    return
+  }
   let body
   if (url.pathname.endsWith('/token') && url.searchParams.get('grant_type') === 'password') {
     const credentials = request.postDataJSON()
-    assert.equal(credentials.email, session.user.email)
+    if (!manual) assert.equal(credentials.email, session.user.email)
+    const account = accounts.find((entry) => entry.user.email === credentials.email)
     passwordAttempts++
     if (credentials.password === unavailablePassword) {
       await route.fulfill({ status: 503, json: { message: 'Auth service unavailable at https://crm-regression.supabase.co' } })
       return
     }
-    if (credentials.password !== testPassword) {
+    if (!account || credentials.password !== testPassword) {
       await route.fulfill({
         status: 400,
         headers: { 'x-supabase-api-version': '2024-01-01', 'access-control-expose-headers': 'x-supabase-api-version' },
@@ -105,7 +142,15 @@ await context.route('https://crm-regression.supabase.co/**', async (route) => {
       })
       return
     }
-    body = session
+    body = account
+  } else if (manual && url.pathname.endsWith('/token') && url.searchParams.get('grant_type') === 'refresh_token') {
+    const { refresh_token } = request.postDataJSON()
+    const account = accounts.find((entry) => entry.refresh_token === refresh_token)
+    if (!account) return route.fulfill({ status: 400, json: { message: 'Invalid test session' } })
+    body = Object.assign(account, testSession(account.user.id, account.user.email, account.user.user_metadata))
+  } else if (url.pathname.endsWith('/rpc/crm_my_workspace_role')) {
+    assert.equal(request.postDataJSON().p_workspace_id, workspaceId)
+    body = roleOf(actor)
   } else if (url.pathname.endsWith('/workspace_members')) {
     counts.workspace++
     if (failNextWorkspaceLoad) {
@@ -180,19 +225,32 @@ await context.route('https://crm-regression.supabase.co/**', async (route) => {
     body = { ...analytics((mine ? outreach.length : 2) + adjustment, earnings.filter((item) => item.user_id === target)
       .reduce((sum, item) => sum + item.amount_kopecks, 0)), profile: {
       id: target, login: mine ? session.user.email : employeeLogin, created_at: '2020-01-01T00:00:00Z',
-      is_admin: target === workspaceOwner,
+      role: roleOf(target), is_admin: roleOf(target) === 'admin',
     } }
   } else if (url.pathname.endsWith('/rpc/crm_team_activity')) {
-    body = { ...analytics(outreach.length, workspaceOwner === userId
+    body = { ...analytics(outreach.length, roleOf(actor) === 'admin'
       ? earnings.reduce((sum, item) => sum + item.amount_kopecks, 0) : null), reconciliation }
     body.daily['2024-02-28'] = 39
     for (const key of ['week', 'month', 'year', 'total']) body.counts[key] += 39
   } else if (url.pathname.endsWith('/rpc/crm_team_members')) {
-    body = [{ id: userId, login: session.user.email, today: outreach.length, total: outreach.length, earnings: 0, last_activity: null },
-      { id: employeeId, login: employeeLogin, today: 2, total: 2, earnings: earnings.reduce((sum, item) => sum + item.amount_kopecks, 0),
-        last_activity: '2024-02-29T07:00:00Z' }]
+    assert.equal(roleOf(actor), 'admin')
+    body = [{ id: userId, login: session.user.email, role: roleOf(userId), avatar_url: ownerAvatar,
+      today: outreach.length, total: outreach.length, earnings: 0, last_activity: null },
+      { id: employeeId, login: employeeLogin, role: roleOf(employeeId), today: 2, total: 2,
+        earnings: earnings.reduce((sum, item) => sum + item.amount_kopecks, 0),
+        last_activity: '2024-02-29T07:00:00Z', avatar_url: manual ? null : missingAvatar },
+      { id: teammateId, login: manual ? 'broken@example.test' : 'teammate@example.test', role: roleOf(teammateId),
+        today: 0, total: 0, earnings: 0, last_activity: null, avatar_url: manual ? missingAvatar : null }]
+  } else if (url.pathname.endsWith('/rpc/crm_set_workspace_member_role')) {
+    assert.equal(actor, workspaceOwner)
+    const { p_workspace_id, p_user_id, p_role } = request.postDataJSON()
+    assert.equal(p_workspace_id, workspaceId)
+    assert.ok([userId, employeeId, teammateId].includes(p_user_id) && p_user_id !== workspaceOwner)
+    assert.ok(['admin', 'employee'].includes(p_role))
+    memberRoles.set(p_user_id, p_role)
+    body = null
   } else if (url.pathname.endsWith('/rpc/crm_mailing_leaderboard')) {
-    assert.equal(workspaceOwner, userId)
+    assert.equal(roleOf(actor), 'admin')
     const { p_on: day, p_period: period } = request.postDataJSON()
     const employeeDaily = { '2024-02-28': 39,
       [analyticsToday]: activityCorrections.filter((item) => item.user_id === employeeId).reduce((sum, item) => sum + item.delta, 0) }
@@ -242,13 +300,15 @@ await context.route('https://crm-regression.supabase.co/**', async (route) => {
       waiting: leads.filter((lead) => lead.status === 'waiting').length, calls_made: calls.filter((call) => call.outcome).length,
       interested: new Set(calls.filter((call) => call.outcome === 'interested').map((call) => call.lead_id)).size }
   } else if (url.pathname.endsWith('/logout')) body = {}
-  else if (url.pathname.endsWith('/user')) body = session.user
+  else if (url.pathname.endsWith('/user')) {
+    body = accounts.find((account) => request.headers().authorization === `Bearer ${account.access_token}`)?.user ?? session.user
+  }
   else throw new Error(`Unexpected API: ${request.method()} ${url.pathname}`)
   if (body === null) await route.fulfill({ status: 204 })
   else await route.fulfill({ json: body })
 })
 await context.route('https://t.me/**', (route) => route.fulfill({ body: 'Telegram link regression' }))
-await context.routeWebSocket('wss://crm-regression.supabase.co/**', (socket) => {
+await context.routeWebSocket(`wss://${new URL(mockOrigin).host}/**`, (socket) => {
   socket.onMessage((raw) => {
     const message = JSON.parse(raw.toString())
     if (message.event === 'phx_join' || message.event === 'heartbeat') {
@@ -257,7 +317,7 @@ await context.routeWebSocket('wss://crm-regression.supabase.co/**', (socket) => 
     }
   })
 })
-await context.addInitScript(({ session }) => {
+if (!manual) await context.addInitScript(({ session }) => {
   if (!sessionStorage.getItem('skip-test-session') && !localStorage.getItem('sb-crm-regression-auth-token')) {
     localStorage.setItem('sb-crm-regression-auth-token', JSON.stringify(session))
   }
@@ -532,8 +592,26 @@ async function employeeAnalytics() {
   const connection = page.getByRole('dialog', { name: 'Подключение к Supabase' })
   assert.equal(await connection.getByLabel('Project URL').inputValue(), 'https://crm-regression.supabase.co')
   await connection.getByRole('button', { name: 'Закрыть' }).click()
-  await page.getByRole('button', { name: 'Личный кабинет' }).click()
+  const account = page.getByRole('button', { name: 'Меню аккаунта' })
+  const accountMenu = page.getByRole('group', { name: 'Аккаунт', exact: true })
+  await page.waitForFunction(() => document.querySelector('.account-trigger img')?.naturalWidth > 0)
+  await account.press('Enter')
+  await accountMenu.getByText(session.user.email, { exact: true }).waitFor()
+  assert.equal(await account.getAttribute('aria-expanded'), 'true')
+  await page.keyboard.press('Tab')
+  assert.equal(await accountMenu.getByRole('button', { name: 'Личный кабинет' }).evaluate((button) => button === document.activeElement), true)
+  await page.keyboard.press('Escape')
+  await accountMenu.waitFor({ state: 'hidden' })
+  assert.equal(await account.evaluate((button) => button === document.activeElement), true)
+  await account.click()
+  await page.getByRole('heading', { name: 'Лиды', exact: true }).click()
+  await accountMenu.waitFor({ state: 'hidden' })
+  await account.click()
+  await accountMenu.getByRole('button', { name: 'Выйти', exact: true }).waitFor()
+  await accountMenu.getByRole('button', { name: 'Личный кабинет' }).click()
   await page.getByRole('heading', { name: session.user.email }).waitFor()
+  await accountMenu.waitFor({ state: 'hidden' })
+  assert.equal(await page.locator('.sidebar').getByRole('button', { name: 'Личный кабинет' }).count(), 1)
   assert.equal(await page.getByRole('button', { name: 'Изменить статистику' }).count(), 0)
   await page.getByRole('region', { name: 'Указанный общий итог рассылок' }).getByText('56', { exact: true }).waitFor()
   const calendar = page.getByRole('group', { name: '365 дней активности' })
@@ -548,6 +626,11 @@ async function employeeAnalytics() {
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true)
   await page.setViewportSize({ width: 1280, height: 900 })
   await page.getByRole('button', { name: 'Пользователи', exact: true }).click()
+  const ownerPhoto = page.getByRole('button', { name: session.user.email, exact: true }).locator('.avatar img')
+  assert.equal(await ownerPhoto.getAttribute('src'), ownerAvatar)
+  assert.equal(await ownerPhoto.getAttribute('referrerpolicy'), 'no-referrer')
+  await page.getByRole('button', { name: employeeLogin, exact: true }).locator('.avatar').filter({ hasText: /^E$/ }).waitFor()
+  await page.getByRole('button', { name: 'teammate@example.test', exact: true }).locator('.avatar').filter({ hasText: /^T$/ }).waitFor()
   await page.getByLabel('Поиск сотрудника').fill('employee')
   await page.getByRole('button', { name: employeeLogin, exact: true }).click()
   await page.getByRole('heading', { name: employeeLogin }).waitFor()
@@ -601,8 +684,18 @@ async function employeeAnalytics() {
   await page.getByText(/Историческая сверка сохранена/).waitFor()
   await page.getByRole('region', { name: 'Рассылки команды' }).getByText('56', { exact: true }).waitFor()
   workspaceOwner = employeeId
+  await page.evaluate((sessionWithoutPhoto) => localStorage.setItem('sb-crm-regression-auth-token', JSON.stringify(sessionWithoutPhoto)),
+    { ...session, user: { ...session.user, user_metadata: {} } })
   await page.reload()
-  await page.getByRole('button', { name: 'Личный кабинет' }).click()
+  await account.locator('.avatar').filter({ hasText: /^R$/ }).waitFor()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await account.click()
+  assert.equal(await accountMenu.evaluate((menu) => {
+    const { left, right } = menu.getBoundingClientRect()
+    return left >= 0 && right <= window.innerWidth
+  }), true)
+  await accountMenu.getByRole('button', { name: 'Личный кабинет' }).click()
+  await page.setViewportSize({ width: 1280, height: 900 })
   await page.getByRole('heading', { name: session.user.email }).waitFor()
   assert.equal(await page.getByRole('button', { name: 'Пользователи', exact: true }).count(), 0)
   assert.equal(await connectionButton.count(), 0)
@@ -619,8 +712,7 @@ async function employeeAnalytics() {
   assert.equal(await page.getByRole('heading', { name: 'Лидерборд рассылок' }).count(), 0)
   console.log('PASS: employee and owner analytics, leap-day calendar, chart periods, earnings editor and historical review')
 }
-try {
-  await page.goto(baseURL)
+async function runBrowserRegression() {
   await rows(['Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon'])
   await page.getByLabel('Ниша', { exact: true }).selectOption('Кафе')
   await page.getByLabel('Поиск', { exact: true }).fill('Alpha')
@@ -759,6 +851,73 @@ try {
   assert.deepEqual(errors, [])
   assert.equal(consoleMessages.some((message) => /\[vite\].*(reload|update)/i.test(message)), false)
   console.log(JSON.stringify({ pageErrors: errors, vite: consoleMessages.filter((message) => message.includes('[vite]')), counts }))
+}
+
+async function runManualPreview() {
+  if (!checkPreview) {
+    console.log(`Тестовая CRM открыта в Chromium. Владелец: ${session.user.email}, сотрудник: ${employeeLogin}, пароль: ${testPassword}.`)
+    console.log('Чтобы завершить тест, закройте окно Chromium.')
+    if (!page.isClosed()) await new Promise((resolve) => page.once('close', resolve))
+    return
+  }
+
+  const signIn = async (login) => {
+    await page.getByLabel('Логин (email)', { exact: true }).fill(login)
+    await page.getByLabel('Пароль', { exact: true }).fill(testPassword)
+    await page.getByRole('button', { name: 'Войти', exact: true }).click()
+    await page.getByRole('button', { name: 'Меню аккаунта' }).waitFor()
+  }
+  const account = page.getByRole('button', { name: 'Меню аккаунта' })
+  const menu = page.getByRole('group', { name: 'Аккаунт', exact: true })
+  const directory = page.getByRole('button', { name: 'Пользователи', exact: true })
+  const employeeRole = page.getByRole('combobox', { name: `Роль ${employeeLogin}` })
+  const signOut = async () => {
+    await account.click()
+    await menu.getByRole('button', { name: 'Выйти', exact: true }).click()
+  }
+  const setEmployeeRole = async (role) => {
+    const [response] = await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith('/crm_set_workspace_member_role')),
+      employeeRole.selectOption(role),
+    ])
+    assert.equal(response.status(), 204)
+  }
+  await signIn(session.user.email)
+  await page.waitForFunction(() => document.querySelector('.account-trigger img')?.naturalWidth > 0)
+  await directory.click()
+  await page.getByRole('button', { name: employeeLogin, exact: true }).locator('.avatar').filter({ hasText: /^S$/ }).waitFor()
+  await page.getByRole('button', { name: 'broken@example.test', exact: true }).locator('.avatar').filter({ hasText: /^B$/ }).waitFor()
+  const ownerRow = page.getByRole('row').filter({ has: page.getByRole('button', { name: session.user.email, exact: true }) })
+  await ownerRow.getByText('Admin', { exact: true }).waitFor()
+  assert.equal(await employeeRole.inputValue(), 'employee')
+  await setEmployeeRole('admin')
+  await signOut()
+  await signIn(employeeLogin)
+  await directory.click()
+  const staffRow = page.getByRole('row').filter({ has: page.getByRole('button', { name: employeeLogin, exact: true }) })
+  await staffRow.getByText('Admin', { exact: true }).waitFor()
+  assert.equal(await page.locator('.member-role-select').count(), 0)
+  await signOut()
+  await signIn(session.user.email)
+  await directory.click()
+  assert.equal(await employeeRole.inputValue(), 'admin')
+  await setEmployeeRole('employee')
+  await signOut()
+  await signIn(employeeLogin)
+  await account.locator('.avatar').filter({ hasText: /^S$/ }).waitFor()
+  assert.equal(await directory.count(), 0)
+  await account.click()
+  await menu.getByRole('button', { name: 'Личный кабинет', exact: true }).click()
+  await page.getByRole('heading', { name: employeeLogin, exact: true }).waitFor()
+  await page.locator('.employee-profile').getByText(/^Сотрудник/).waitFor()
+  assert.deepEqual(errors, [])
+  console.log('PASS: local test preview, account menu, avatars, role assignment and administrative access')
+}
+
+try {
+  await page.goto(baseURL)
+  if (manual) await runManualPreview()
+  else await runBrowserRegression()
 } finally {
   if (nativeBrowser) {
     const shutdown = await browser.newBrowserCDPSession()

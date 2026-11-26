@@ -1,7 +1,7 @@
-import { useState } from 'react'
-import type { SupabaseClient } from '@supabase/supabase-js'
+import { useEffect, useId, useRef, useState } from 'react'
+import type { SupabaseClient, User } from '@supabase/supabase-js'
 import { Archive, BarChart3, BriefcaseBusiness, Building2, CircleGauge, Cloud, Copy, Database, Leaf, LogOut, Map, Menu, UserRound, UsersRound, X } from 'lucide-react'
-import type { Workspace } from '../types'
+import type { Workspace, WorkspaceRole } from '../types'
 import type { ConnectionSettings } from '../lib/supabase'
 import { useLeads } from '../hooks/useLeads'
 import { LeadsPage } from './LeadsPage'
@@ -9,23 +9,29 @@ import { ParserPage } from './ParserPage'
 import { StatisticsPage } from './StatisticsPage'
 import { EmployeePage } from './EmployeePage'
 import { TeamMembersPage } from './TeamMembersPage'
-import { useActivityRevision } from '../hooks/useAnalytics'
+import { UserAvatar } from './UserAvatar'
+import { useActivityRevision, useAnalytics } from '../hooks/useAnalytics'
 
 type Section = 'overview' | 'leads' | 'parser' | 'statistics' | 'archive' | 'employee' | 'members'
 
 type ConnectionDetails = Pick<ConnectionSettings, 'url' | 'configurationError'>
 
-export function Dashboard({ client, workspace, email, userId, connection, onSignOut }: {
-  client: SupabaseClient; workspace: Workspace; email: string; userId: string
+export function Dashboard({ client, workspace, user, connection, onSignOut }: {
+  client: SupabaseClient; workspace: Workspace; user: User
   connection: ConnectionDetails; onSignOut: () => void
 }) {
-  const [section, setSection] = useState<Section>('leads')
+  const [selectedSection, setSection] = useState<Section>('leads')
   const [teamOpen, setTeamOpen] = useState(false)
   const [connectionOpen, setConnectionOpen] = useState(false)
   const [mobileNav, setMobileNav] = useState(false)
   const leadsState = useLeads(client, workspace.id)
   const revision = useActivityRevision(client, workspace.id)
-  const admin = workspace.owner_id === userId
+  const userId = user.id
+  const login = user.email || user.phone || 'Аккаунт'
+  const owner = workspace.owner_id === userId
+  const { data: role } = useAnalytics<WorkspaceRole>(client, 'crm_my_workspace_role', { p_workspace_id: workspace.id }, revision)
+  const admin = role === null ? owner : role === 'admin'
+  const section = selectedSection === 'members' && !admin ? 'leads' : selectedSection
   const choose = (next: Section) => { setSection(next); setMobileNav(false) }
 
   return <div className="app-shell">
@@ -54,9 +60,9 @@ export function Dashboard({ client, workspace, email, userId, connection, onSign
         <strong className="team-title">{workspace.name}</strong>
         <div className="top-actions">
           <button className="icon-button" title="Команда и код приглашения" onClick={() => setTeamOpen(true)}><UsersRound /></button>
-          {admin && <button className="icon-button" title="Подключение к Supabase" onClick={() => setConnectionOpen(true)}><Database /></button>}
+          {owner && <button className="icon-button" title="Подключение к Supabase" onClick={() => setConnectionOpen(true)}><Database /></button>}
           <button className="icon-button" title="Выйти" onClick={onSignOut}><LogOut /></button>
-          <div className="avatar">{email.slice(0, 1).toUpperCase()}</div>
+          <AccountMenu login={login} metadata={user.user_metadata} onOpenProfile={() => choose('employee')} onSignOut={onSignOut} />
         </div>
       </header>
       <main className="workspace">
@@ -67,14 +73,55 @@ export function Dashboard({ client, workspace, email, userId, connection, onSign
           totalLeads={leadsState.loading || leadsState.error ? null : leadsState.leads.length} />}
         {section === 'employee' && <EmployeePage client={client} workspaceId={workspace.id} userId={userId}
           revision={revision} admin={admin} leads={leadsState.leads} />}
-        {section === 'members' && admin && <TeamMembersPage client={client} workspaceId={workspace.id}
-          revision={revision} leads={leadsState.leads} />}
+        {section === 'members' && <TeamMembersPage client={client} workspaceId={workspace.id} ownerId={workspace.owner_id}
+          canManageRoles={owner} revision={revision} leads={leadsState.leads} />}
         {section === 'overview' && <Overview leads={leadsState.leads.filter((lead) => !lead.archived_at)}
           loading={leadsState.loading} onOpenLeads={() => setSection('leads')} />}
       </main>
     </div>
-    {teamOpen && <TeamDialog workspace={workspace} email={email} onClose={() => setTeamOpen(false)} />}
-    {admin && connectionOpen && <ConnectionDialog details={connection} onClose={() => setConnectionOpen(false)} />}
+    {teamOpen && <TeamDialog workspace={workspace} email={login} onClose={() => setTeamOpen(false)} />}
+    {owner && connectionOpen && <ConnectionDialog details={connection} onClose={() => setConnectionOpen(false)} />}
+  </div>
+}
+
+function AccountMenu({ login, metadata, onOpenProfile, onSignOut }: {
+  login: string; metadata: User['user_metadata']; onOpenProfile: () => void; onSignOut: () => void
+}) {
+  const [open, setOpen] = useState(false)
+  const root = useRef<HTMLDivElement>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const menuId = useId()
+
+  useEffect(() => {
+    if (!open) return
+    const dismissOutside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !root.current?.contains(event.target)) setOpen(false)
+    }
+    const dismissOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      setOpen(false)
+      trigger.current?.focus()
+    }
+    document.addEventListener('pointerdown', dismissOutside)
+    document.addEventListener('keydown', dismissOnEscape)
+    return () => {
+      document.removeEventListener('pointerdown', dismissOutside)
+      document.removeEventListener('keydown', dismissOnEscape)
+    }
+  }, [open])
+
+  return <div className="account-menu-wrap" ref={root}
+    onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false) }}>
+    <button className="account-trigger" ref={trigger} type="button" aria-label="Меню аккаунта"
+      aria-expanded={open} aria-controls={open ? menuId : undefined} onClick={() => setOpen((value) => !value)}>
+      <UserAvatar login={login} url={metadata?.avatar_url} picture={metadata?.picture} />
+    </button>
+    {open && <div className="account-menu" id={menuId} role="group" aria-label="Аккаунт">
+      <p className="account-login">{login}</p>
+      <button type="button" onClick={() => { setOpen(false); onOpenProfile(); trigger.current?.focus() }}><UserRound /> Личный кабинет</button>
+      <button type="button" onClick={() => { setOpen(false); onSignOut() }}><LogOut /> Выйти</button>
+    </div>}
   </div>
 }
 

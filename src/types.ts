@@ -51,6 +51,9 @@ export interface Workspace {
   owner_id: string
 }
 
+export type WorkspaceRole = 'admin' | 'employee'
+export const workspaceRoleLabels: Record<WorkspaceRole, string> = { admin: 'Admin', employee: 'Сотрудник' }
+
 export const statusLabels: Record<LeadStatus, string> = {
   newLead: 'Новый', inProgress: 'В работе', waiting: 'Отложен',
   offer: 'Оффер', rejected: 'Отказ',

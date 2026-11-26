@@ -6,7 +6,7 @@ import { ActivityCorrections } from './ActivityCorrections'
 import { useAnalytics } from '../hooks/useAnalytics'
 import { calendarDate, fullDate, money, timeLabel, type Earning, type EmployeeActivity } from '../lib/analytics'
 import { getErrorMessage, withTimeout } from '../lib/errors'
-import type { Lead } from '../types'
+import { workspaceRoleLabels, type Lead } from '../types'
 
 interface EmployeeProps {
   client: SupabaseClient; workspaceId: string; userId: string; revision: number; admin: boolean; leads: Lead[]
@@ -28,10 +28,11 @@ export function EmployeePage(props: EmployeeProps) {
 export function EmployeeDetails({ activity, onSaved, editActivity = false, ...props }: EmployeeProps & {
   activity: EmployeeActivity; onSaved: () => void; editActivity?: boolean
 }) {
+  const role = activity.profile.role ?? (activity.profile.is_admin ? 'admin' : 'employee')
   return <div className="analytics-stack">
     <section className="analytics-panel employee-profile">
       <div className="employee-icon"><UserRound /></div>
-      <div><h2>{activity.profile.login}</h2><p>{activity.profile.is_admin ? 'Администратор' : 'Сотрудник'}
+      <div><h2>{activity.profile.login}</h2><p>{workspaceRoleLabels[role]}
         {activity.profile.created_at && ` · Аккаунт создан ${timeLabel(activity.profile.created_at, activity.zone)}`}</p></div>
     </section>
     <section className="analytics-panel"><h3>Статистика рассылок</h3>

@@ -65,7 +65,7 @@ export function App() {
   if (!workspace) {
     return <WorkspaceScreen client={client} email={session.user.email ?? ''} onReady={reloadWorkspace} onSignOut={signOut} />
   }
-  return <Dashboard key={`${session.user.id}:${workspace.id}`} client={client} workspace={workspace} email={session.user.email ?? ''} userId={session.user.id}
+  return <Dashboard key={`${session.user.id}:${workspace.id}`} client={client} workspace={workspace} user={session.user}
     connection={settings} onSignOut={signOut} />
 }
 

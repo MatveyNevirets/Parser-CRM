@@ -12,7 +12,7 @@ const bootstrap = (db) => db.exec(`
   create role anon;
   create role authenticated;
   create schema auth;
-  create table auth.users (id uuid primary key, email text, phone text, created_at timestamptz default now());
+  create table auth.users (id uuid primary key, email text, phone text, created_at timestamptz default now(), raw_user_meta_data jsonb);
   create function auth.uid() returns uuid language sql stable as $$
     select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid;
   $$;
@@ -145,6 +145,73 @@ test('call results and contact history keep processed leads out of the work queu
   } finally { await db.close() }
 })
 
+test('workspace roles agree across directory, profile and administrative access', async () => {
+  const db = new PGlite()
+  const [owner, first, second, outsider] = Array.from({ length: 4 }, () => randomUUID())
+  try {
+    await bootstrap(db)
+    const files = (await readdir(migrations)).filter((name) => name.endsWith('.sql')).sort()
+    for (const file of files) await apply(db, file)
+    for (const id of [owner, first, second, outsider]) await db.query('insert into auth.users(id) values ($1)', [id])
+    await db.exec('set role authenticated')
+    const as = (id) => db.query("select set_config('request.jwt.claim.sub', $1, false)", [id])
+    await as(owner)
+    const team = (await db.query("select public.create_workspace('Роли') id")).rows[0].id
+    const invite = (await db.query('select invite_code from public.workspaces where id = $1', [team])).rows[0].invite_code
+    const ownRole = async () => (await db.query('select public.crm_my_workspace_role($1) role', [team])).rows[0].role
+    const profile = async (id) => (await db.query('select public.crm_employee_activity($1,$2) data', [team, id])).rows[0].data.profile
+    assert.equal(await ownRole(), 'admin')
+    assert.equal((await profile(owner)).role, 'admin')
+    assert.equal((await db.query('select role from public.workspace_members')).rows[0].role, 'admin')
+
+    const setRole = (id, role) => db.query('select public.crm_set_workspace_member_role($1,$2,$3)', [team, id, role])
+    const members = async () => (await db.query('select public.crm_team_members($1) data', [team])).rows[0].data
+    const teamActivity = async () => (await db.query('select public.crm_team_activity($1) data', [team])).rows[0].data
+    for (const id of [first, second]) {
+      await as(id)
+      await db.query('select public.join_workspace($1)', [invite])
+      assert.equal(await ownRole(), 'employee')
+      assert.equal((await profile(id)).role, 'employee')
+      await assert.rejects(() => setRole(id, 'admin'), /только владелец/)
+      await assert.rejects(() => members(), /администратору/)
+    }
+    await as(owner)
+    await assert.rejects(() => setRole(owner, 'employee'), /Роль владельца/)
+    await assert.rejects(() => setRole(outsider, 'admin'), /Участник не найден/)
+    await assert.rejects(() => setRole(first, 'owner'), /допустимую роль/)
+    await setRole(first, 'admin')
+    await setRole(second, 'admin')
+    assert.equal((await members()).filter(({ role }) => role === 'admin').length, 3)
+
+    for (const id of [first, second]) {
+      await as(id)
+      assert.equal(await ownRole(), 'admin')
+      const directory = await members()
+      assert.equal(directory.length, 3)
+      assert.equal(directory.find((member) => member.id === id).role, await ownRole())
+      assert.ok((await teamActivity()).earnings)
+      const ownProfile = await profile(id)
+      assert.equal(ownProfile.role, await ownRole())
+      assert.equal(ownProfile.is_admin, ownProfile.role === 'admin')
+      await assert.rejects(() => setRole(id, 'employee'), /только владелец/)
+      await assert.rejects(() => db.exec("update public.workspace_members set role = 'admin'"), /permission denied/)
+      await assert.rejects(() => db.query('select * from private.crm_workspace_roles'), /permission denied/)
+    }
+    await as(owner)
+    await setRole(first, 'employee')
+    await as(first)
+    assert.equal(await ownRole(), 'employee')
+    assert.equal((await profile(first)).role, 'employee')
+    assert.equal((await teamActivity()).earnings, null)
+    await assert.rejects(() => members(), /администратору/)
+    await as(second)
+    assert.equal((await members()).filter(({ role }) => role === 'admin').length, 2)
+    await as(outsider)
+    assert.equal(await ownRole(), null)
+    await assert.rejects(() => setRole(outsider, 'admin'), /Нет доступа/)
+  } finally { await db.close() }
+})
+
 test('parser publication and sales workflows in PostgreSQL', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'pahota-sales-postgres-'))
   let db = new PGlite(directory)
@@ -168,6 +235,7 @@ test('parser publication and sales workflows in PostgreSQL', async (t) => {
     for (const file of files.filter((name) => name >= '20261118')) {
       await apply(db, file)
     }
+    assert.equal((await db.query('select role from public.workspace_members where user_id = $1', [userId])).rows[0].role, 'admin')
     assert.deepEqual((await db.query(
       'select status, notes, yandex_maps_url, archived_at, manually_queued_for_calls from public.leads where id = $1', [legacy.id],
     )).rows[0], { status: 'inProgress', notes: 'Контакт 2025', yandex_maps_url: 'https://yandex.ru/maps/org/123',
@@ -230,8 +298,14 @@ test('parser publication and sales workflows in PostgreSQL', async (t) => {
       const secondLead = randomUUID()
       const earning = randomUUID()
       const setActor = (actor) => db.query("select set_config('request.jwt.claim.sub', $1, false)", [actor])
-      for (const [id, email] of [[owner, 'owner@example.test'], [employee, 'employee@example.test'], [foreign, 'other@example.test']]) {
-        await db.query('insert into auth.users(id,email) values ($1,$2)', [id,email])
+      const ownerPhoto = 'https://photos.example.test/owner.png'
+      const employeePhoto = 'https://photos.example.test/employee.png'
+      for (const [id, email, metadata] of [
+        [owner, 'owner@example.test', { avatar_url: ownerPhoto, picture: employeePhoto, private_field: 'internal' }],
+        [employee, 'employee@example.test', { avatar_url: 'http://photos.example.test/unsafe.png', picture: employeePhoto }],
+        [foreign, 'other@example.test', { avatar_url: ownerPhoto }],
+      ]) {
+        await db.query('insert into auth.users(id,email,raw_user_meta_data) values ($1,$2,$3)', [id, email, metadata])
       }
       await db.query("insert into public.workspaces(id, name, owner_id) values ($1, 'Аналитика', $2)", [team, owner])
       await db.query('insert into public.workspace_members(workspace_id,user_id) values ($1,$2),($1,$3)', [team, owner, employee])
@@ -295,7 +369,11 @@ test('parser publication and sales workflows in PostgreSQL', async (t) => {
         await assert.rejects(() => save(10000, 1), /изменилось/)
         assert.equal((await personal(employee)).earnings.day, 12075)
         assert.equal((await shared()).earnings.total, 12075)
-        assert.equal((await members()).find((person) => person.id === employee).earnings, 12075)
+        const memberDirectory = await members()
+        assert.deepEqual(Object.fromEntries(memberDirectory.map((person) => [person.id, person.avatar_url])),
+          { [owner]: ownerPhoto, [employee]: employeePhoto })
+        assert.equal(memberDirectory.find((person) => person.id === employee).earnings, 12075)
+        assert.ok(memberDirectory.every((person) => !('private_field' in person) && !('raw_user_meta_data' in person)))
         assert.equal((await db.query('select * from public.crm_earnings_history($1,$2)', [team,employee])).rows.length, 1)
         const message = randomUUID()
         await db.query('select public.mark_mailing_message($1,$2,1)', [secondLead,message])

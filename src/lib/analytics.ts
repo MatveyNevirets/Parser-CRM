@@ -1,3 +1,5 @@
+import type { WorkspaceRole } from '../types'
+
 export const periods = [
   { key: 'day', label: 'День', totalLabel: 'За сегодня' },
   { key: 'week', label: 'Неделя', totalLabel: 'За неделю' },
@@ -18,13 +20,15 @@ export interface Activity {
 }
 
 export interface EmployeeActivity extends Activity {
-  profile: { id: string; login: string; created_at: string | null; is_admin: boolean }
+  profile: { id: string; login: string; created_at: string | null; role?: WorkspaceRole; is_admin: boolean }
 }
 export interface TeamActivity extends Activity {
   reconciliation: { cutoff: string; additional: number } | null
 }
 export interface Employee {
   id: string; login: string; today: number; total: number; earnings: number; last_activity: string | null
+  avatar_url?: string | null
+  role?: WorkspaceRole
 }
 export interface Earning {
   id: string; earned_on: string; amount_kopecks: number; comment: string
